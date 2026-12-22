@@ -41,6 +41,11 @@
   --sidebar-border: oklch(0.90 0.005 70);
   --sidebar-ring: oklch(0.40 0.008 55);
   --minor: oklch(79.048% 0.09676 65.127 / 0.658);
+  /* Chart signals. Pairs checked for contrast and colour-blind separation. */
+  --signal-up: #2f8f46;
+  --signal-slow: #b27c00;
+  --signal-slow-text: #8a5f00;
+  --signal-down: #c21f2b;
 }
 
 .dark {
@@ -79,7 +84,10 @@
   --sidebar-border: oklch(0.26 0.006 55);
   --sidebar-ring: oklch(0.80 0.005 70);
   --minor: oklch(79.048% 0.09676 65.127 / 0.658);
-
+  --signal-up: #46a85e;
+  --signal-slow: #c4921c;
+  --signal-slow-text: #dfae3f;
+  --signal-down: #e23c3a;
 }
 
 @theme inline {

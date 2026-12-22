@@ -1,5 +1,6 @@
 import { Queue } from 'bullmq';
 import { createRedisConnection } from './connection';
+import type { AggregatedCheckResult } from '../monitor-checker';
 
 /**
  * Queue names used throughout the application.
@@ -16,12 +17,13 @@ export const QUEUE_NAMES = {
  */
 export interface CheckRequestJob {
   monitorId: string;
+  kind: 'HTTP' | 'HEARTBEAT';
   url: string;
   region: string;
-  name: string;
-  userId: string;
   interval: number;
-  dependencyIds: string[];
+  suspect: boolean;
+  expectBody: string | null;
+  acceptStatus: number | null;
 }
 
 /**
@@ -29,50 +31,34 @@ export interface CheckRequestJob {
  */
 export interface CheckResultJob {
   monitorId: string;
-  url: string;
-  name: string;
-  userId: string;
+  /** when the check ran, ISO 8601; also what makes redelivery idempotent */
   timestamp: string;
-  regionResults: Array<{
-    region: string;
-    status: string;
-    responseTime: number;
-    code: number | null;
-    errorType: string;
-    source: string;
-  }>;
-  aggregated: {
-    status: string;
-    responseTime: number;
-    code: number | null;
-    downVotes: number;
-    degradedVotes: number;
-    upVotes: number;
-    quorum: number;
-    totalRegions: number;
-    retryAfterSeconds: number | null;
-    redirectStatus: number | null;
-    finalUrl: string | null;
-  };
+  /** null for a heartbeat that never came */
+  result: AggregatedCheckResult | null;
+  /** set when the site asked to be left alone for a while */
+  due?: string;
 }
 
 /**
- * Job data for a notification dispatch request.
+ * Follow-up for one monitor, queued only after its check has been committed.
  */
-export interface NotificationJob {
-  userId: string;
-  event: 'DOWN' | 'RECOVERY';
-  monitorName: string;
-  monitorUrl: string;
-  httpCode: number | null;
-  responseTime: number;
+export interface IncidentJob {
+  monitorId: string;
+  openedIncidentId: string | null;
+  resolvedIncidentIds: string[];
 }
+
+/**
+ * Says only "there is something in the outbox". The messages themselves live in
+ * the Delivery table, where losing Redis cannot lose them.
+ */
+export type NotificationJob = Record<string, never>;
 
 // ── Queue Instances (lazy singletons) ──
 
 let _monitorChecksQueue: Queue<CheckRequestJob> | null = null;
 let _persistenceQueue: Queue<CheckResultJob> | null = null;
-let _incidentQueue: Queue<CheckResultJob> | null = null;
+let _incidentQueue: Queue<IncidentJob> | null = null;
 let _notificationsQueue: Queue<NotificationJob> | null = null;
 
 export function getMonitorChecksQueue(): Queue<CheckRequestJob> {
@@ -88,15 +74,27 @@ export function getPersistenceQueue(): Queue<CheckResultJob> {
   if (!_persistenceQueue) {
     _persistenceQueue = new Queue(QUEUE_NAMES.CHECK_RESULTS_PERSISTENCE, {
       connection: createRedisConnection(),
+      defaultJobOptions: {
+        attempts: 5,
+        backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: { count: 1000 },
+        removeOnFail: { count: 5000 },
+      },
     });
   }
   return _persistenceQueue;
 }
 
-export function getIncidentQueue(): Queue<CheckResultJob> {
+export function getIncidentQueue(): Queue<IncidentJob> {
   if (!_incidentQueue) {
     _incidentQueue = new Queue(QUEUE_NAMES.CHECK_RESULTS_INCIDENT, {
       connection: createRedisConnection(),
+      defaultJobOptions: {
+        attempts: 5,
+        backoff: { type: 'exponential', delay: 2000 },
+        removeOnComplete: { count: 1000 },
+        removeOnFail: { count: 5000 },
+      },
     });
   }
   return _incidentQueue;

@@ -28,6 +28,8 @@ model User {
   accounts             Account[]
   sessions             Session[]
   monitors             Monitor[]
+  deploys              Deploy[]
+  apiKeys              ApiKey[]
   statusPages          StatusPage[]
   notificationChannels NotificationChannel[]
 }
@@ -70,6 +72,11 @@ model VerificationToken {
 
 // Monitors
 
+enum MonitorKind {
+  HTTP // Watchtower asks
+  HEARTBEAT // the job tells Watchtower
+}
+
 enum MonitorStatus {
   UP
   DOWN
@@ -80,6 +87,7 @@ enum MonitorStatus {
 model Monitor {
   id          String        @id @default(cuid())
   userId      String
+  kind        MonitorKind   @default(HTTP)
   name        String
   url         String
   interval    Int           @default(900) // seconds (15 minutes)
@@ -88,13 +96,44 @@ model Monitor {
   lastCheckAt DateTime?
   createdAt   DateTime      @default(now())
 
+  // When it is next due. HTTP: the next probe. HEARTBEAT: the moment a missing ping
+  // becomes late. Null while paused. Claiming a monitor pushes this forward, so a
+  // worker that dies simply lets the claim lapse.
+  nextCheckAt DateTime? @default(now())
+
+  // Heartbeats
+  heartbeatToken String?   @unique
+  graceSeconds   Int       @default(300)
+  jobStartedAt   DateTime?
+
+  // Extra conditions for HTTP checks
+  expectBody   String? // the page must contain this
+  acceptStatus Int? // this code counts as up, e.g. 401 on a private API
+
+  // Streak of failed checks, so confirming an outage needs no query over Check.
+  consecutiveDown Int       @default(0)
+  // Something failed somewhere on the last check, so look from every region next time
+  suspect         Boolean   @default(false)
+  downSince       DateTime?
+
+  // Objectives. Availability is a percentage over 30 days; the latency objective
+  // is the time 95% of requests should beat (null = not set).
+  sloTarget          Float     @default(99.9)
+  latencyObjectiveMs Int?
+  tlsExpiresAt       DateTime?
+
   user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   checks       Check[]
   incidents    Incident[]
+  buckets      TelemetryBucket[]
+  intervals    StatusInterval[]
+  burnAlerts   BurnAlert[]
+  deploys      Deploy[]
   dependencies Monitor[]  @relation("MonitorDependencies")
   dependents   Monitor[]  @relation("MonitorDependencies")
 
   @@index([userId])
+  @@index([nextCheckAt])
 }
 
 // Checks (ping results)
@@ -129,6 +168,9 @@ enum ProbeErrorType {
   CONNECT
   HTTP
   UNKNOWN
+  CONTENT // answered, but without the expected text
+  MISSED // a heartbeat did not arrive
+  JOB_FAILED // a job reported failure
 }
 
 model CheckRegionResult {
@@ -149,6 +191,70 @@ model CheckRegionResult {
   @@index([region, createdAt])
 }
 
+// Telemetry (see lib/engine)
+
+enum BucketGrain {
+  M15
+  H1
+  D1
+}
+
+// One monitor over one slice of time: a latency sketch and counters per region.
+// Buckets merge exactly, so old ones are folded into coarser grains.
+model TelemetryBucket {
+  monitorId String
+  grain     BucketGrain
+  start     DateTime
+  checks    Int         @default(0)
+  regions   Json
+
+  monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  @@id([monitorId, grain, start])
+  @@index([grain, start])
+}
+
+enum TimelineStatus {
+  UP
+  DEGRADED
+  DOWN
+  UNKNOWN
+}
+
+// Written only when the status changes. Uptime is measured from these.
+model StatusInterval {
+  id        String         @id @default(cuid())
+  monitorId String
+  status    TimelineStatus
+  startedAt DateTime
+  endedAt   DateTime?
+
+  monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  @@unique([monitorId, startedAt])
+  @@index([monitorId, endedAt])
+}
+
+enum BurnKind {
+  AVAILABILITY
+  LATENCY
+}
+
+// Raised while an error budget is being spent too fast.
+model BurnAlert {
+  id         String    @id @default(cuid())
+  monitorId  String
+  kind       BurnKind
+  policy     String // fast | medium | slow
+  burnRate   Float
+  startedAt  DateTime  @default(now())
+  resolvedAt DateTime?
+
+  monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  @@index([monitorId, resolvedAt])
+}
+
 // Incidents
 
 enum IncidentStatus {
@@ -165,11 +271,16 @@ model Incident {
   summary    String?
   startedAt  DateTime       @default(now())
   resolvedAt DateTime?
+  diagnosis  Json? // ranked causes with evidence, from lib/engine/diagnosis
+  // Work still owed after a status change: OPENED or RESOLVED. Cleared in the same
+  // transaction that queues the alert, so a crash in between is picked up later.
+  followUp   String?
 
   monitor  Monitor          @relation(fields: [monitorId], references: [id], onDelete: Cascade)
   timeline IncidentUpdate[]
 
   @@index([monitorId])
+  @@index([followUp])
 }
 
 model IncidentUpdate {
@@ -207,6 +318,8 @@ model StatusPage {
 enum NotificationChannelType {
   EMAIL
   WEBHOOK
+  SLACK
+  DISCORD
 }
 
 model NotificationChannel {
@@ -218,7 +331,82 @@ model NotificationChannel {
   enabled   Boolean                 @default(true)
   createdAt DateTime                @default(now())
 
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries Delivery[]
+
+  @@index([userId])
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+// The outbox. One row per message per channel, written together with the change
+// that caused it and retried until it is delivered or given up on.
+model Delivery {
+  id            String         @id @default(cuid())
+  channelId     String
+  dedupeKey     String         @unique
+  event         String
+  payload       Json
+  status        DeliveryStatus @default(PENDING)
+  attempts      Int            @default(0)
+  nextAttemptAt DateTime       @default(now())
+  lastError     String?
+  createdAt     DateTime       @default(now())
+  sentAt        DateTime?
+
+  channel NotificationChannel @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([channelId, createdAt])
+}
+
+// Deploys
+
+model Deploy {
+  id         String   @id @default(cuid())
+  userId     String
+  monitorId  String
+  version    String
+  url        String?
+  deployedAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  monitor Monitor @relation(fields: [monitorId], references: [id], onDelete: Cascade)
+
+  @@index([monitorId, deployedAt])
+}
+
+// Only a hash is kept. The key itself is shown once.
+model ApiKey {
+  id         String    @id @default(cuid())
+  userId     String
+  name       String
+  hash       String    @unique
+  prefix     String
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime?
+
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId])
+}
+
+// Shared by every server process
+
+model RateLimit {
+  key     String   @id
+  count   Int
+  resetAt DateTime
+
+  @@index([resetAt])
+}
+
+model SystemState {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
 }

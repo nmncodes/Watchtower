@@ -1,13 +1,10 @@
 import { NextResponse } from "next/server";
-import { checkAllDueMonitors } from "@/lib/monitor-checker";
+import { finishUp, runDueChecks } from "@/lib/monitor-checker";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { timingSafeEqual } from "crypto";
-import { prisma } from "@/lib/prisma";
-import {
-  QUEUE_ENABLED,
-  getMonitorChecksQueue,
-} from "@/lib/queue";
-import type { CheckRequestJob } from "@/lib/queue";
+import { compactTelemetry } from "@/lib/telemetry";
+import { flushDeliveries } from "@/lib/deliveries";
+import { QUEUE_ENABLED, enqueueDue } from "@/lib/queue";
 
 function safeCompare(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
@@ -20,15 +17,18 @@ export const revalidate = 0;
 
 const CRON_SECRET = process.env.CRON_SECRET;
 
-const MIN_EFFECTIVE_INTERVAL_SECONDS = Number(
-  process.env.MONITOR_MIN_EFFECTIVE_INTERVAL_SECONDS ?? "30"
-);
+/** Vercel stops the function after this many seconds. */
+export const maxDuration = 60;
+
+/** cron-job.org gives up after 30 s, so be done before that. */
+const TIME_BUDGET_MS = Number(process.env.CRON_TIME_BUDGET_MS ?? "25000");
 
 /**
  * GET /api/cron — Called by an external scheduler (Vercel Cron, GitHub Actions, etc.)
  *
  * When QUEUE_ENABLED=true: enqueues due monitors to BullMQ and returns immediately.
- * When QUEUE_ENABLED=false: runs checks synchronously (legacy behavior).
+ * When QUEUE_ENABLED=false: works through due monitors until done or out of time.
+ * Overlapping calls share the work, so more monitors just means more calls.
  */
 export async function GET(req: Request) {
   const diagnostics = {
@@ -43,6 +43,20 @@ export async function GET(req: Request) {
 
   console.log("Cron request diagnostics:", diagnostics);
 
+  // Verify auth if CRON_SECRET is set
+  if (CRON_SECRET) {
+    const url = new URL(req.url);
+    const secret =
+      url.searchParams.get("secret") ??
+      req.headers.get("authorization")?.replace("Bearer ", "");
+    if (!secret || !safeCompare(secret, CRON_SECRET)) {
+      return NextResponse.json(
+        { error: "Unauthorized" },
+        { status: 401 }
+      );
+    }
+  }
+
   // Fetch the public IP of this serverless function
   let runnerIp = "unknown";
   try {
@@ -52,21 +66,7 @@ export async function GET(req: Request) {
     console.error("Failed to fetch runner IP", err);
   }
 
-  // Verify auth if CRON_SECRET is set
-  if (CRON_SECRET) {
-    const url = new URL(req.url);
-    const secret =
-      url.searchParams.get("secret") ??
-      req.headers.get("authorization")?.replace("Bearer ", "");
-    if (!secret || !safeCompare(secret, CRON_SECRET)) {
-      return NextResponse.json(
-        { error: "Unauthorized", runnerIp, diagnostics },
-        { status: 401 }
-      );
-    }
-  }
-
-  const rateLimit = await checkRateLimit(2, 60_000, "cron");
+  const rateLimit = await checkRateLimit(30, 60_000, "cron");
   if (!rateLimit.success) {
     return NextResponse.json(
       { error: "Too many requests", runnerIp, diagnostics },
@@ -74,91 +74,21 @@ export async function GET(req: Request) {
     );
   }
 
-  // ── Queue path: enqueue check requests and return immediately ──
-  if (QUEUE_ENABLED) {
-    try {
-      const now = new Date();
+  // Cheap when there is nothing old enough to fold, which is most of the time.
+  await compactTelemetry().catch((error) => console.error("Compaction failed:", error));
 
-      const monitors = await prisma.monitor.findMany({
-        where: { status: { not: "PAUSED" } },
-        include: {
-          dependencies: { select: { id: true } },
-        },
-      });
-
-      const due = monitors.filter((m) => {
-        if (!m.lastCheckAt) return true;
-        const elapsed = (now.getTime() - m.lastCheckAt.getTime()) / 1000;
-        const effectiveInterval = Math.max(
-          m.interval,
-          MIN_EFFECTIVE_INTERVAL_SECONDS
-        );
-        return elapsed >= effectiveInterval;
-      });
-
-      if (due.length === 0) {
-        return NextResponse.json({
-          mode: "queue",
-          total: monitors.length,
-          enqueued: 0,
-          runnerIp,
-          diagnostics,
-        });
-      }
-
-      const queue = getMonitorChecksQueue();
-      const jobs = due.map((m) => {
-        const payload: CheckRequestJob = {
-          monitorId: m.id,
-          url: m.url,
-          region: m.region,
-          name: m.name,
-          userId: m.userId,
-          interval: m.interval,
-          dependencyIds: m.dependencies.map((d) => d.id),
-        };
-        return {
-          name: 'scheduled-check',
-          data: payload,
-          opts: {
-            jobId: `cron-${m.id}-${now.getTime()}`,
-            removeOnComplete: true,
-            removeOnFail: true,
-          }
-        };
-      });
-
-      await queue.addBulk(jobs);
-
-      console.log(
-        `[Cron/BullMQ] Enqueued ${due.length}/${monitors.length} monitors`
-      );
-
-      return NextResponse.json({
-        mode: "queue",
-        total: monitors.length,
-        enqueued: due.length,
-        runnerIp,
-        diagnostics,
-      });
-    } catch (error) {
-      console.error("Cron Queue enqueue failed:", error);
-      return NextResponse.json(
-        { error: "Cron Queue enqueue failed", runnerIp, diagnostics },
-        { status: 500 }
-      );
-    }
-  }
-
-  // ── Legacy synchronous path ──
   try {
-    const result = await checkAllDueMonitors();
-    return NextResponse.json({ mode: "sync", ...result, runnerIp, diagnostics });
+    if (QUEUE_ENABLED) {
+      const enqueued = await enqueueDue();
+      await finishUp(Date.now() + 5_000);
+      // In case the workers are down, alerts already written still go out.
+      await flushDeliveries(Date.now() + 5_000);
+      return NextResponse.json({ mode: "queue", enqueued, runnerIp, diagnostics });
+    }
+    const summary = await runDueChecks(TIME_BUDGET_MS);
+    return NextResponse.json({ mode: "sync", ...summary, runnerIp, diagnostics });
   } catch (error) {
     console.error("Cron check failed:", error);
-    return NextResponse.json(
-      { error: "Cron check failed", runnerIp, diagnostics },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: "Cron check failed", runnerIp, diagnostics }, { status: 500 });
   }
 }

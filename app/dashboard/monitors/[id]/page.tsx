@@ -7,14 +7,18 @@ import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   ArrowLeft, TrendingUp, AlertCircle, Loader2, Play, Pause, RefreshCw, Info,
-  Clock, Percent, ArrowDown, ArrowUp, Minus,
+  Clock, ArrowDown, ArrowUp, Minus,
 } from 'lucide-react';
 import Link from 'next/link';
 import {
-  AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  ComposedChart, Area, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
 } from 'recharts';
 import { formatDistanceToNow, format } from 'date-fns';
 import { toast } from 'sonner';
+import { describeInterval, HeartbeatSetup } from '@/components/heartbeat-setup';
+import { UptimeBar, type UptimeSlot } from '@/components/uptime-bar';
+import { CauseList } from '@/components/war-room/diagnosis-panel';
+import { formatDuration, formatMs, formatUptime, type BudgetStatus, type Diagnosis, type UptimeSummary } from '@/lib/engine';
 
 interface Check {
   id: string;
@@ -65,28 +69,35 @@ interface Monitor {
   createdAt: string;
   checks: Check[];
   incidents: Incident[];
+  kind: 'HTTP' | 'HEARTBEAT';
+  heartbeatToken: string | null;
+  graceSeconds: number;
+  expectBody: string | null;
 }
 
-type TimeRange = '24h' | '7d' | '30d';
-
-function computeUptime(checks: Check[]): number {
-  if (checks.length === 0) return 100;
-  const upCount = checks.filter((c) => c.status === 'UP').length;
-  return Math.round((upCount / checks.length) * 10000) / 100;
+interface Telemetry {
+  uptime: UptimeSummary;
+  slots: UptimeSlot[];
+  latency: { p50: number | null; p95: number | null; p99: number | null; samples: number };
+  series: { t: number; p50: number | null; p95: number | null; failed: number; probes: number }[];
+  regions: { name: string; probes: number; failed: number; p50: number | null; usual: number | null; slow: boolean }[];
+  phases: { name: string; ms: number }[] | null;
+  budget: BudgetStatus | null;
+  latencyObjectiveMs: number | null;
+  tlsExpiresAt: number | null;
+  diagnosis: Diagnosis | null;
+  deploys: { id: string; at: number; version: string; url: string | null }[];
 }
 
-function computeStats(checks: Check[]) {
-  if (checks.length === 0) return { avg: 0, min: 0, max: 0, p95: 0 };
-  const times = checks.map((c) => c.responseTime).sort((a, b) => a - b);
-  const sum = times.reduce((a, b) => a + b, 0);
-  const p95idx = Math.floor(times.length * 0.95);
-  return {
-    avg: Math.round(sum / times.length),
-    min: times[0],
-    max: times[times.length - 1],
-    p95: times[Math.min(p95idx, times.length - 1)],
-  };
-}
+type TimeRange = '24h' | '7d' | '30d' | '90d';
+
+const RANGE_LABEL: Record<TimeRange, string> = {
+  '24h': '24 hours ago', '7d': '7 days ago', '30d': '30 days ago', '90d': '90 days ago',
+};
+
+const PHASE_LABEL: Record<string, string> = {
+  dns: 'DNS lookup', tcp: 'Connect', tls: 'TLS handshake', ttfb: 'Waiting for server', download: 'Download',
+};
 
 export default function MonitorDetailPage() {
   const params = useParams<{ id: string }>();
@@ -95,14 +106,22 @@ export default function MonitorDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [timeRange, setTimeRange] = useState<TimeRange>('24h');
   const [checking, setChecking] = useState(false);
+  const [telemetry, setTelemetry] = useState<Telemetry | null>(null);
 
   const fetchMonitor = useCallback((range: TimeRange) => {
-    fetch(`/api/monitors/${params.id}?range=${range}`)
-      .then((res) => {
+    const read = (path: string) =>
+      fetch(path).then((res) => {
         if (!res.ok) throw new Error('Monitor not found');
         return res.json();
+      });
+    Promise.all([
+      read(`/api/monitors/${params.id}?range=${range}`),
+      read(`/api/monitors/${params.id}/telemetry?range=${range}`),
+    ])
+      .then(([monitorData, telemetryData]) => {
+        setMonitor(monitorData);
+        setTelemetry(telemetryData);
       })
-      .then((data) => setMonitor(data))
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
   }, [params.id]);
@@ -111,8 +130,8 @@ export default function MonitorDetailPage() {
     fetchMonitor(timeRange);
 
     // Auto-refresh based on monitor interval (or every 15s as fallback)
-    const pollMs = monitor?.interval ? Math.max(monitor.interval * 1000, 10_000) : 15_000;
-    const interval = setInterval(() => fetchMonitor(timeRange), pollMs);
+    const pollMs = monitor?.interval ? Math.max(monitor.interval * 1000, 30_000) : 30_000;
+    const interval = setInterval(() => { if (!document.hidden) fetchMonitor(timeRange); }, pollMs);
     return () => clearInterval(interval);
   }, [params.id, timeRange, fetchMonitor, monitor?.interval]);
 
@@ -150,41 +169,14 @@ export default function MonitorDetailPage() {
     }
   };
 
-  const stats = useMemo(() => (monitor ? computeStats(monitor.checks) : { avg: 0, min: 0, max: 0, p95: 0 }), [monitor]);
-  const uptime = useMemo(() => (monitor ? computeUptime(monitor.checks) : 100), [monitor]);
-  const latestRegionResults = useMemo(
-    () => monitor?.checks?.[0]?.regionResults ?? [],
-    [monitor]
-  );
-
-  // Build chart data — reversed to chronological order
   const chartData = useMemo(() => {
-    if (!monitor) return [];
     const fmt = timeRange === '24h' ? 'HH:mm' : timeRange === '7d' ? 'EEE HH:mm' : 'MMM dd';
-    return monitor.checks
-      .slice()
-      .reverse()
-      .map((c) => ({
-        time: format(new Date(c.createdAt), fmt),
-        value: c.responseTime,
-        status: c.status,
-      }));
-  }, [monitor, timeRange]);
-
-  // Uptime bar data: last 30 time slots
-  const uptimeBar = useMemo(() => {
-    if (!monitor || monitor.checks.length === 0) return [];
-    const checks = monitor.checks.slice().reverse();
-    const slotSize = Math.max(1, Math.floor(checks.length / 30));
-    const slots: { status: 'up' | 'down' | 'degraded' }[] = [];
-    for (let i = 0; i < checks.length; i += slotSize) {
-      const slice = checks.slice(i, i + slotSize);
-      const hasDown = slice.some((c) => c.status === 'DOWN');
-      const hasDegraded = slice.some((c) => c.status === 'DEGRADED');
-      slots.push({ status: hasDown ? 'down' : hasDegraded ? 'degraded' : 'up' });
-    }
-    return slots.slice(0, 30);
-  }, [monitor]);
+    return (telemetry?.series ?? []).map((point) => ({
+      time: format(point.t, fmt),
+      p50: point.p50 === null ? null : Math.round(point.p50),
+      p95: point.p95 === null ? null : Math.round(point.p95),
+    }));
+  }, [telemetry, timeRange]);
 
   if (loading) {
     return (
@@ -194,7 +186,7 @@ export default function MonitorDetailPage() {
     );
   }
 
-  if (error || !monitor) {
+  if (error || !monitor || !telemetry) {
     return (
       <div className="p-8 text-center">
         <p className="text-destructive text-lg font-medium mb-4">{error ?? 'Monitor not found'}</p>
@@ -205,6 +197,7 @@ export default function MonitorDetailPage() {
     );
   }
 
+  const isJob = monitor.kind === 'HEARTBEAT';
   const statusLabel = monitor.status.toLowerCase();
   const statusColor = statusLabel === 'up' ? 'bg-green-600' : statusLabel === 'down' ? 'bg-red-600' : statusLabel === 'degraded' ? 'bg-yellow-600' : 'bg-gray-400';
 
@@ -224,10 +217,10 @@ export default function MonitorDetailPage() {
               <div className={`w-3 h-3 rounded-full ${statusColor}`} />
               <h1 className="text-3xl font-bold">{monitor.name}</h1>
             </div>
-            <p className="text-muted-foreground">{monitor.url}</p>
+            <p className="text-muted-foreground">{isJob ? `Cron job, ${describeInterval(monitor.interval).toLowerCase()}` : monitor.url}</p>
           </div>
           <div className="flex gap-2">
-            <Button
+            {!isJob && <Button
               size="sm"
               variant="outline"
               className="gap-2"
@@ -236,7 +229,7 @@ export default function MonitorDetailPage() {
             >
               {checking ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
               Check Now
-            </Button>
+            </Button>}
             <Button
               size="sm"
               variant={monitor.status === 'PAUSED' ? 'default' : 'outline'}
@@ -253,6 +246,12 @@ export default function MonitorDetailPage() {
         </div>
       </div>
 
+      {isJob && monitor.heartbeatToken ? (
+        <details className="mb-6 rounded-xl border border-border bg-card p-5" open={!monitor.lastCheckAt}>
+          <summary className="cursor-pointer font-medium">{monitor.lastCheckAt ? 'How this job is connected' : 'Waiting for the first ping. Connect your job:'}</summary>
+          <div className="mt-4 max-w-2xl"><HeartbeatSetup token={monitor.heartbeatToken} /></div>
+        </details>
+      ) : (
       <Alert className="mb-6">
         <Info className="h-4 w-4" />
         <AlertTitle>Reachability can vary by network</AlertTitle>
@@ -264,36 +263,37 @@ export default function MonitorDetailPage() {
           </p>
         </AlertDescription>
       </Alert>
+      )}
 
 
-      {uptimeBar.length > 0 && (
+      {telemetry.diagnosis && (
         <Card className="p-6 mb-6">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-medium text-muted-foreground">Uptime</h2>
-            <span className={`text-2xl font-bold ${uptime >= 99 ? 'text-green-600' : uptime >= 95 ? 'text-yellow-600' : 'text-red-600'}`}>
-              {uptime}%
-            </span>
-          </div>
-          <div className="flex gap-0.5">
-            {uptimeBar.map((slot, i) => (
-              <div
-                key={i}
-                className={`flex-1 h-8 rounded-sm ${
-                  slot.status === 'up' ? 'bg-green-500' : slot.status === 'down' ? 'bg-red-500' : 'bg-yellow-500'
-                }`}
-                title={slot.status}
-              />
-            ))}
-          </div>
-          <div className="flex justify-between mt-1">
-            <span className="text-xs text-muted-foreground">
-              {timeRange === '24h' ? '24 hours ago' : timeRange === '7d' ? '7 days ago' : '30 days ago'}
-            </span>
-            <span className="text-xs text-muted-foreground">Now</span>
-          </div>
+          <h2 className="text-sm font-medium text-muted-foreground mb-3">
+            {telemetry.diagnosis.mode === 'failing' ? 'Why it is failing' : telemetry.diagnosis.mode === 'partial' ? 'Some regions cannot reach it' : 'Why it is slow'}
+          </h2>
+          <div className="max-w-2xl"><CauseList diagnosis={telemetry.diagnosis} /></div>
         </Card>
       )}
 
+      <Card className="p-6 mb-6">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="text-sm font-medium text-muted-foreground">Uptime</h2>
+          <span className="text-2xl font-bold tabular-nums">{formatUptime(telemetry.uptime.ratio)}</span>
+        </div>
+        <UptimeBar
+          slots={telemetry.slots}
+          unit={timeRange === '90d' ? 'day' : 'time'}
+          label={`Uptime since ${RANGE_LABEL[timeRange]}: ${formatUptime(telemetry.uptime.ratio)}`}
+        />
+        <div className="flex justify-between mt-1 text-xs text-muted-foreground">
+          <span>{RANGE_LABEL[timeRange]}</span>
+          <span>
+            {telemetry.uptime.downMs > 0 ? `Down for ${formatDuration(telemetry.uptime.downMs)}` : telemetry.uptime.ratio === null ? '' : 'No downtime'}
+            {telemetry.uptime.unknownMs > 0 ? `, not checked for ${formatDuration(telemetry.uptime.unknownMs)}` : ''}
+          </span>
+          <span>Now</span>
+        </div>
+      </Card>
 
       <div className="grid grid-cols-2 lg:grid-cols-6 gap-4 mb-6">
         <Card className="p-4">
@@ -303,34 +303,26 @@ export default function MonitorDetailPage() {
             <p className="text-lg font-bold capitalize">{statusLabel}</p>
           </div>
         </Card>
-
         <Card className="p-4">
-          <p className="text-xs text-muted-foreground mb-1">Avg Response</p>
-          <p className="text-lg font-bold">{stats.avg}<span className="text-sm font-normal text-muted-foreground">ms</span></p>
+          <p className="text-xs text-muted-foreground mb-1">{isJob ? 'Usually takes' : 'Typical response'}</p>
+          <p className="text-lg font-bold tabular-nums">{formatMs(telemetry.latency.p50)}</p>
         </Card>
-
         <Card className="p-4">
-          <p className="text-xs text-muted-foreground mb-1">Min / Max</p>
-          <p className="text-lg font-bold">
-            <span className="text-green-600">{stats.min}</span>
-            <span className="text-muted-foreground font-normal mx-1">/</span>
-            <span className="text-red-600">{stats.max}</span>
-            <span className="text-sm font-normal text-muted-foreground">ms</span>
+          <p className="text-xs text-muted-foreground mb-1">95% are faster than</p>
+          <p className="text-lg font-bold tabular-nums">{formatMs(telemetry.latency.p95)}</p>
+        </Card>
+        <Card className="p-4">
+          <p className="text-xs text-muted-foreground mb-1">99% are faster than</p>
+          <p className="text-lg font-bold tabular-nums">{formatMs(telemetry.latency.p99)}</p>
+        </Card>
+        <Card className="p-4">
+          <p className="text-xs text-muted-foreground mb-1">Error budget left</p>
+          <p className="text-lg font-bold tabular-nums" style={telemetry.budget && telemetry.budget.remaining < 0 ? { color: 'var(--signal-down)' } : undefined}>
+            {telemetry.budget ? (telemetry.budget.remaining < 0 ? 'Overspent' : `${Math.round(telemetry.budget.remaining * 100)}%`) : 'No data'}
           </p>
         </Card>
-
         <Card className="p-4">
-          <p className="text-xs text-muted-foreground mb-1">P95</p>
-          <p className="text-lg font-bold">{stats.p95}<span className="text-sm font-normal text-muted-foreground">ms</span></p>
-        </Card>
-
-        <Card className="p-4">
-          <p className="text-xs text-muted-foreground mb-1">Probe Regions</p>
-          <p className="text-lg font-bold">{latestRegionResults.length || 1}</p>
-        </Card>
-
-        <Card className="p-4">
-          <p className="text-xs text-muted-foreground mb-1">Last Check</p>
+          <p className="text-xs text-muted-foreground mb-1">{isJob ? 'Last heard from' : 'Last check'}</p>
           <p className="text-sm font-bold">
             {monitor.lastCheckAt
               ? formatDistanceToNow(new Date(monitor.lastCheckAt), { addSuffix: true })
@@ -346,15 +338,15 @@ export default function MonitorDetailPage() {
             <div className="flex items-center justify-between mb-6">
               <h2 className="font-semibold flex items-center gap-2">
                 <TrendingUp className="w-5 h-5" />
-                Response Time
+                {isJob ? 'How long it takes' : 'Response Time'}
               </h2>
               <div className="flex gap-1">
-                {(['24h', '7d', '30d'] as TimeRange[]).map((r) => (
+                {(['24h', '7d', '30d', '90d'] as TimeRange[]).map((r) => (
                   <Button
                     key={r}
                     size="sm"
                     variant={timeRange === r ? 'default' : 'ghost'}
-                    onClick={() => { setLoading(true); setTimeRange(r); }}
+                    onClick={() => setTimeRange(r)}
                     className="text-xs px-3"
                   >
                     {r}
@@ -363,43 +355,44 @@ export default function MonitorDetailPage() {
               </div>
             </div>
             {chartData.length > 1 ? (
-              <ResponsiveContainer width="100%" height={300}>
-                <AreaChart data={chartData}>
-                  <defs>
-                    <linearGradient id="responseGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.2} />
-                      <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                  <XAxis dataKey="time" stroke="var(--muted-foreground)" fontSize={11} interval="preserveStartEnd" />
-                  <YAxis stroke="var(--muted-foreground)" fontSize={11} tickFormatter={(v) => `${v}ms`} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      borderRadius: '0.5rem',
-                      fontSize: '0.875rem',
-                    }}
-                    labelStyle={{ color: 'var(--foreground)' }}
-                    formatter={(value: number) => [`${value}ms`, 'Response Time']}
-                  />
-                  <Area type="monotone" dataKey="value" stroke="var(--primary)" strokeWidth={2} fill="url(#responseGrad)" dot={false} />
-                </AreaChart>
-              </ResponsiveContainer>
+              <>
+                <ResponsiveContainer width="100%" height={300}>
+                  <ComposedChart data={chartData}>
+                    <CartesianGrid stroke="var(--border)" vertical={false} />
+                    <XAxis dataKey="time" stroke="var(--muted-foreground)" fontSize={11} interval="preserveStartEnd" minTickGap={40} />
+                    <YAxis stroke="var(--muted-foreground)" fontSize={11} tickFormatter={(v) => formatMs(v).replace(' ', '\u00a0')} width={60} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: 'var(--card)',
+                        border: '1px solid var(--border)',
+                        borderRadius: '0.5rem',
+                        fontSize: '0.875rem',
+                      }}
+                      labelStyle={{ color: 'var(--foreground)' }}
+                      itemStyle={{ color: 'var(--foreground)' }}
+                      formatter={(value: number, name: string) => [formatMs(value), name === 'p95' ? 'Slowest 5% start at' : 'Typical']}
+                    />
+                    <Area type="monotone" dataKey="p95" stroke="var(--muted-foreground)" strokeOpacity={0.6} strokeWidth={1} fill="var(--muted-foreground)" fillOpacity={0.12} dot={false} isAnimationActive={false} />
+                    <Line type="monotone" dataKey="p50" stroke="var(--foreground)" strokeWidth={2} dot={false} isAnimationActive={false} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+                <div className="flex gap-5 mt-3 text-xs text-muted-foreground">
+                  <span className="flex items-center gap-1.5"><span className="h-0.5 w-4 bg-foreground" />Typical (median)</span>
+                  <span className="flex items-center gap-1.5"><span className="h-2 w-4 border-t border-muted-foreground bg-muted-foreground/15" />95th percentile</span>
+                </div>
+              </>
             ) : (
               <p className="text-sm text-muted-foreground text-center py-12">
-                {chartData.length === 1 ? 'Need at least 2 checks to draw a chart' : 'No check data in this time range'}
+                The chart appears after a few checks.
               </p>
             )}
           </Card>
-
 
           {monitor.checks.length > 0 && (
             <Card className="p-6">
               <h2 className="font-semibold mb-4 flex items-center gap-2">
                 <Clock className="w-5 h-5" />
-                Recent Checks
+                Status changes and failed checks
               </h2>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
@@ -436,7 +429,7 @@ export default function MonitorDetailPage() {
               </div>
               {monitor.checks.length > 20 && (
                 <p className="text-xs text-muted-foreground text-center mt-3">
-                  Showing 20 of {monitor.checks.length} checks
+                  Showing the latest 20 of {monitor.checks.length}
                 </p>
               )}
             </Card>
@@ -450,13 +443,39 @@ export default function MonitorDetailPage() {
             <h3 className="font-semibold mb-4">Monitor Details</h3>
             <div className="space-y-3 text-sm">
               <div className="flex justify-between">
-                <span className="text-muted-foreground">Check Interval</span>
-                <span className="font-medium">{monitor.interval}s</span>
+                <span className="text-muted-foreground">{isJob ? 'Should run' : 'Checked'}</span>
+                <span className="font-medium">{describeInterval(monitor.interval)}</span>
               </div>
+              {isJob && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Alert if late by</span>
+                  <span className="font-medium">{formatDuration(monitor.graceSeconds * 1000)}</span>
+                </div>
+              )}
+              {monitor.expectBody && (
+                <div className="flex justify-between gap-4">
+                  <span className="text-muted-foreground">Must contain</span>
+                  <span className="truncate font-medium">{monitor.expectBody}</span>
+                </div>
+              )}
               <div className="flex justify-between">
-                <span className="text-muted-foreground">Total Checks</span>
-                <span className="font-medium">{monitor.checks.length}</span>
+                <span className="text-muted-foreground">Availability target</span>
+                <span className="font-medium">{telemetry.budget?.target ?? 99.9}%</span>
               </div>
+              {telemetry.latencyObjectiveMs && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Response target</span>
+                  <span className="font-medium">95% under {formatMs(telemetry.latencyObjectiveMs)}</span>
+                </div>
+              )}
+              {telemetry.tlsExpiresAt && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Certificate</span>
+                  <span className="font-medium" style={telemetry.tlsExpiresAt - Date.now() < 14 * 86_400_000 ? { color: 'var(--signal-down)' } : undefined}>
+                    {telemetry.tlsExpiresAt < Date.now() ? 'Expired' : 'Expires'} {formatDistanceToNow(telemetry.tlsExpiresAt, { addSuffix: true })}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-muted-foreground">Created</span>
                 <span className="font-medium">{format(new Date(monitor.createdAt), 'MMM dd, yyyy')}</span>
@@ -464,42 +483,60 @@ export default function MonitorDetailPage() {
             </div>
           </Card>
 
-          {latestRegionResults.length > 0 && (
+          {!isJob && telemetry.regions.length > 0 && (
             <Card className="p-6">
-              <h3 className="font-semibold mb-4">Regional Results (Latest Check)</h3>
-              <div className="space-y-2">
-                {latestRegionResults.map((result) => {
-                  const label = result.status.toLowerCase();
-                  const tone =
-                    label === 'up'
-                      ? 'text-green-600'
-                      : label === 'down'
-                        ? 'text-red-600'
-                        : 'text-yellow-600';
-
-                  return (
-                    <div
-                      key={`${result.region}-${result.createdAt ?? ''}`}
-                      className="flex items-center justify-between rounded-md border border-border/70 px-3 py-2"
-                    >
-                      <div>
-                        <p className="text-sm font-medium">{result.region}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {result.responseTime}ms {result.redirectStatus
-                            ? `• HTTP ${result.redirectStatus} -> ${result.code ?? '—'}`
-                            : result.code ? `• HTTP ${result.code}` : ''}
-                        </p>
-                      </div>
-                      <span className={`text-xs font-semibold uppercase ${tone}`}>
-                        {result.status}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+              <h3 className="font-semibold mb-4">By region, last hour</h3>
+              <table className="w-full text-sm tabular-nums">
+                <thead className="sr-only"><tr><th>Region</th><th>Response time</th><th>Compared with usual</th></tr></thead>
+                <tbody>
+                  {telemetry.regions.map((region) => (
+                    <tr key={region.name} className="border-t border-border/60 first:border-0">
+                      <td className="py-2">{region.name}</td>
+                      <td className="py-2 text-right font-medium" style={region.slow ? { color: 'var(--signal-slow-text)' } : undefined}>
+                        {region.p50 !== null ? formatMs(region.p50) : region.probes ? 'No answer' : 'Not asked'}
+                      </td>
+                      <td className="py-2 pl-3 text-right text-muted-foreground">
+                        {region.failed > 0
+                          ? <span style={{ color: 'var(--signal-down)' }}>{region.failed} of {region.probes} failed</span>
+                          : region.usual ? `usually ${formatMs(region.usual)}` : ''}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </Card>
           )}
 
+          {telemetry.phases && (
+            <Card className="p-6">
+              <h3 className="font-semibold mb-4">Where the time goes</h3>
+              <ul className="space-y-2.5 text-sm">
+                {telemetry.phases.map((phase) => {
+                  const longest = Math.max(...telemetry.phases!.map((ph) => ph.ms), 1);
+                  return (
+                    <li key={phase.name}>
+                      <div className="flex justify-between tabular-nums"><span>{PHASE_LABEL[phase.name]}</span><span className="text-muted-foreground">{phase.ms} ms</span></div>
+                      <div className="mt-1 h-1.5 bg-muted" aria-hidden="true"><div className="h-full bg-foreground" style={{ width: `${(phase.ms / longest) * 100}%` }} /></div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </Card>
+          )}
+
+          {telemetry.deploys.length > 0 && (
+            <Card className="p-6">
+              <h3 className="font-semibold mb-4">Deploys</h3>
+              <ul className="space-y-2 text-sm">
+                {telemetry.deploys.map((d) => (
+                  <li key={d.id} className="flex justify-between gap-4">
+                    {d.url ? <a href={d.url} target="_blank" rel="noreferrer" className="truncate font-medium underline underline-offset-4">{d.version}</a> : <span className="truncate font-medium">{d.version}</span>}
+                    <span className="shrink-0 text-muted-foreground">{formatDistanceToNow(d.at, { addSuffix: true })}</span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          )}
 
           <Card className="p-6">
             <h2 className="font-semibold mb-4 flex items-center gap-2">

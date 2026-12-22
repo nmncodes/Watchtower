@@ -1,65 +1,46 @@
 import { Worker, Job } from 'bullmq';
 import { createRedisConnection } from '../lib/queue/connection';
-import { QUEUE_NAMES } from '../lib/queue/queues';
+import { QUEUE_NAMES, getIncidentQueue } from '../lib/queue/queues';
 import type { CheckResultJob } from '../lib/queue/queues';
-import { prisma } from '../lib/prisma';
-import { WRITE_ONLY_ON_CHANGE } from '../lib/config';
-import type { CheckStatus, ProbeErrorType } from '../lib/generated/prisma/client';
+import { ingestCheck } from '../lib/ingest';
+import { recordMissedHeartbeat } from '../lib/heartbeat';
+import { compactTelemetry } from '../lib/telemetry';
+import { onShutdown } from './lifecycle';
+
+const incidentQueue = getIncidentQueue();
+
+/**
+ * Lets the rest of a scheduling round land first, so a service is not blamed
+ * for a dependency whose own failure is still in the queue behind it.
+ */
+const SETTLE_DELAY_MS = 15_000;
 
 const worker = new Worker<CheckResultJob>(
   QUEUE_NAMES.CHECK_RESULTS_PERSISTENCE,
   async (job: Job<CheckResultJob>) => {
-    const msg = job.data;
-    const newStatus = msg.aggregated.status as CheckStatus;
+    const { monitorId, timestamp, result, due } = job.data;
+    const outcome = result
+      ? await ingestCheck(monitorId, result, new Date(timestamp), due ? new Date(due) : undefined)
+      : await recordMissedHeartbeat(monitorId);
 
-    if (WRITE_ONLY_ON_CHANGE) {
-      const monitor = await prisma.monitor.findUnique({
-        where: { id: msg.monitorId },
-        select: { status: true },
-      });
-      const previousStatus = monitor?.status;
-      const statusChanged = previousStatus !== newStatus;
-
-      if (!statusChanged && previousStatus !== 'DOWN') {
-        console.log(
-          `[persistence-worker] SKIPPING check row for ${msg.monitorId} (no change)`
-        );
-        await prisma.monitor.update({
-          where: { id: msg.monitorId },
-          data: { status: newStatus, lastCheckAt: new Date(msg.timestamp) },
-        });
-        return;
-      }
+    if (!outcome?.applied) {
+      console.log(`[persistence-worker] Ignored a duplicate, late or paused check for ${monitorId}`);
+      return;
     }
 
-    await prisma.$transaction(async (tx) => {
-      await tx.check.create({
-        data: {
-          monitorId: msg.monitorId,
-          status: msg.aggregated.status as CheckStatus,
-          responseTime: msg.aggregated.responseTime,
-          code: msg.aggregated.code,
-          redirectStatus: msg.aggregated.redirectStatus,
-          finalUrl: msg.aggregated.finalUrl,
-          regionResults: {
-            create: msg.regionResults.map((r) => ({
-              region: r.region,
-              status: r.status as CheckStatus,
-              responseTime: r.responseTime,
-              code: r.code,
-              errorType: r.errorType as ProbeErrorType,
-            })),
-          },
-        },
-      });
-
-      await tx.monitor.update({
-        where: { id: msg.monitorId },
-        data: { status: newStatus, lastCheckAt: new Date(msg.timestamp) },
-      });
-    });
-
-    console.log(`[persistence-worker] WROTE check row for ${msg.monitorId}`);
+    await incidentQueue.add(
+      'settle',
+      {
+        monitorId,
+        openedIncidentId: outcome.openedIncidentId,
+        resolvedIncidentIds: outcome.resolvedIncidentIds,
+      },
+      {
+        jobId: `settle-${monitorId}-${new Date(timestamp).getTime()}`,
+        delay: outcome.openedIncidentId ? SETTLE_DELAY_MS : 0,
+      }
+    );
+    console.log(`[persistence-worker] ${outcome.name}: ${outcome.status}${outcome.statusChanged ? ' (changed)' : ''}`);
   },
   {
     connection: createRedisConnection(),
@@ -71,13 +52,16 @@ worker.on('failed', (job, err) => {
   console.error(`[persistence-worker] Job ${job?.id} failed:`, err.message);
 });
 
+const compact = () =>
+  compactTelemetry()
+    .then((rows) => rows && console.log(`[persistence-worker] Compacted ${rows} buckets`))
+    .catch((err) => console.error('[persistence-worker] Compaction failed:', err));
+const compaction = setInterval(compact, 60 * 60 * 1000);
+void compact();
+
 console.log('[persistence-worker] Started, waiting for jobs...');
 
-const shutdown = async () => {
-  console.log('[persistence-worker] Shutting down...');
-  await worker.close();
-  process.exit(0);
-};
-
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+onShutdown('persistence-worker', () => {
+  clearInterval(compaction);
+  return worker.close();
+});

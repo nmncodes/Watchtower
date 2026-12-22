@@ -6,7 +6,8 @@ import { usePathname } from 'next/navigation';
 import { useSession, signOut } from 'next-auth/react';
 import { useTheme } from 'next-themes';
 import { Button } from '@/components/ui/button';
-import { Menu, X, Moon, Sun, LogOut, BarChart3, AlertCircle, Settings, Home, User } from 'lucide-react';
+import { SystemBanner } from '@/components/system-banner';
+import { Menu, X, Moon, Sun, LogOut, BarChart3, AlertCircle, Settings, Home, Radar } from 'lucide-react';
 
 export default function DashboardLayout({
   children,
@@ -29,6 +30,7 @@ export default function DashboardLayout({
 
   const navItems = [
     { label: 'Dashboard', path: '/dashboard', icon: Home },
+    { label: 'War Room', path: '/dashboard/war-room', icon: Radar },
     { label: 'Monitors', path: '/dashboard/monitors', icon: BarChart3 },
     { label: 'Incidents', path: '/dashboard/incidents', icon: AlertCircle },
     { label: 'Settings', path: '/dashboard/settings', icon: Settings },
@@ -119,6 +121,7 @@ export default function DashboardLayout({
               onClick={() => setSidebarOpen(false)}
             />
           )}
+          <SystemBanner />
           {children}
         </main>
     </div>

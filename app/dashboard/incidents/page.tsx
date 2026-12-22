@@ -2,8 +2,13 @@
 
 import { useState, useEffect } from 'react';
 import { Card } from '@/components/ui/card';
-import { AlertTriangle, Clock, CheckCircle2, Loader2 } from 'lucide-react';
-import { formatDistanceToNow, format } from 'date-fns';
+import { AlertTriangle, Check, Clock, CheckCircle2, Copy, Loader2 } from 'lucide-react';
+import { format } from 'date-fns';
+import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
+import { CauseList } from '@/components/war-room/diagnosis-panel';
+import { formatDuration } from '@/lib/engine/format';
+import type { StoredDiagnosis } from '@/lib/incidents';
 import { CreateIncidentDialog } from '@/components/create-incident-dialog';
 
 interface TimelineEntry {
@@ -21,11 +26,35 @@ interface Incident {
   resolvedAt: string | null;
   monitor: { id: string; name: string };
   timeline: TimelineEntry[];
+  diagnosis: StoredDiagnosis | null;
 }
 
 interface MonitorOption {
   id: string;
   name: string;
+}
+
+function PostmortemButton({ incidentId }: { incidentId: string }) {
+  const [state, setState] = useState<'idle' | 'working' | 'copied'>('idle');
+  const copy = async () => {
+    setState('working');
+    try {
+      const res = await fetch(`/api/incidents/${incidentId}/postmortem`);
+      if (!res.ok) throw new Error('Could not write the postmortem. Try again in a moment.');
+      await navigator.clipboard.writeText(await res.text());
+      setState('copied');
+      setTimeout(() => setState('idle'), 2000);
+    } catch (error) {
+      setState('idle');
+      toast.error(error instanceof Error ? error.message : 'Could not copy the postmortem.');
+    }
+  };
+  return (
+    <Button variant="outline" size="sm" onClick={copy} disabled={state === 'working'}>
+      {state === 'copied' ? <Check className="w-4 h-4" /> : state === 'working' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Copy className="w-4 h-4" />}
+      {state === 'copied' ? 'Postmortem copied' : 'Copy postmortem draft'}
+    </Button>
+  );
 }
 
 export default function IncidentsPage() {
@@ -93,7 +122,7 @@ export default function IncidentsPage() {
         </div>
         <CreateIncidentDialog
           monitors={monitors}
-          onCreated={(inc) => setIncidents((prev) => [inc, ...prev])}
+          onCreated={(inc) => setIncidents((prev) => [{ timeline: [], diagnosis: null, ...inc }, ...prev])}
         />
       </div>
 
@@ -109,7 +138,7 @@ export default function IncidentsPage() {
             const isResolved = incident.status === 'RESOLVED';
             const duration =
               incident.resolvedAt
-                ? formatDistanceToNow(new Date(incident.startedAt))
+                ? formatDuration(new Date(incident.resolvedAt).getTime() - new Date(incident.startedAt).getTime())
                 : 'Ongoing';
 
             return (
@@ -135,7 +164,7 @@ export default function IncidentsPage() {
                       </span>
                       {incident.resolvedAt && (
                         <>
-                          <span>→</span>
+                          <span>to</span>
                           <span>{format(new Date(incident.resolvedAt), 'yyyy-MM-dd HH:mm')}</span>
                         </>
                       )}
@@ -161,7 +190,21 @@ export default function IncidentsPage() {
                 </div>
 
 
-                {incident.timeline.length > 0 && (
+                {incident.diagnosis && (
+                  <div className="mb-5 max-w-2xl">
+                    <p className="text-sm font-medium mb-3">Likely cause</p>
+                    <CauseList diagnosis={incident.diagnosis} />
+                    {incident.diagnosis.suppressedBy && (
+                      <p className="mt-4 text-sm text-muted-foreground">
+                        No separate alert was sent for this one. It went down because of {incident.diagnosis.rootName}.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                <div className="mb-5"><PostmortemButton incidentId={incident.id} /></div>
+
+                {(incident.timeline?.length ?? 0) > 0 && (
                   <div className="border-t border-border pt-4">
                     <p className="text-sm font-medium mb-4">Incident Timeline</p>
                     <div className="space-y-3">

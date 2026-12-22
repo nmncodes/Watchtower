@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getCurrentMonitorActor } from "@/lib/session";
-import { sendNotifications } from "@/lib/notifications";
+import { sendTest } from "@/lib/deliveries";
 
 // POST /api/notification-channels/:id/test — Send a test notification
 export async function POST(
@@ -22,14 +22,16 @@ export async function POST(
       return NextResponse.json({ error: "Not found" }, { status: 404 });
     }
 
-    // Send a test notification through this specific channel
-    await sendNotifications(actor.userId, {
-      monitorName: "Test Monitor",
+    const problem = await sendTest(channel.id, {
+      monitorName: "Test monitor",
       monitorUrl: "https://example.com",
       event: "DOWN",
       httpCode: 503,
       responseTime: 5000,
+      cause: "This is a test. Nothing is wrong.",
+      nextSteps: ["If you can read this, alerts will reach you here."],
     });
+    if (problem) return NextResponse.json({ error: problem }, { status: 502 });
 
     return NextResponse.json({ ok: true, message: "Test notification sent" });
   } catch (error) {

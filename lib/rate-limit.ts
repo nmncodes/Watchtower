@@ -1,44 +1,40 @@
-import { headers } from 'next/headers';
+import { headers } from "next/headers";
+import { prisma } from "@/lib/prisma";
 
-const rateLimit = new Map<string, { count: number; resetAt: number }>();
+export interface RateLimitResult {
+  success: boolean;
+  remaining: number;
+}
 
-export async function checkRateLimit(
-  limit: number = 60,
-  windowMs: number = 60_000,
-  identifier?: string
-): Promise<{ success: boolean; remaining: number }> {
+/**
+ * Fixed-window counter in Postgres, so the limit holds across every server
+ * process. An in-memory counter resets on each serverless instance, which on
+ * Vercel means it barely limits anything.
+ *
+ * One atomic statement: concurrent requests cannot both read the old count. If
+ * the database is unreachable the request is let through, since whatever comes
+ * next will fail on its own.
+ */
+export async function consume(key: string, limit: number, windowMs: number): Promise<RateLimitResult> {
+  const now = new Date();
+  const resetAt = new Date(now.getTime() + windowMs);
+  try {
+    const [row] = await prisma.$queryRaw<{ count: number }[]>`
+      INSERT INTO "RateLimit" ("key", "count", "resetAt") VALUES (${key}, 1, ${resetAt})
+      ON CONFLICT ("key") DO UPDATE SET
+        "count" = CASE WHEN "RateLimit"."resetAt" <= ${now} THEN 1 ELSE "RateLimit"."count" + 1 END,
+        "resetAt" = CASE WHEN "RateLimit"."resetAt" <= ${now} THEN ${resetAt} ELSE "RateLimit"."resetAt" END
+      RETURNING "count"`;
+    return { success: row.count <= limit, remaining: Math.max(0, limit - row.count) };
+  } catch (error) {
+    console.error("[rate-limit] Could not count, letting the request through:", error);
+    return { success: true, remaining: limit };
+  }
+}
+
+/** Rate limit by caller address. */
+export async function checkRateLimit(limit = 60, windowMs = 60_000, identifier?: string): Promise<RateLimitResult> {
   const headerStore = await headers();
-  // Vercel proxy headers
-  const forwardedFor = headerStore.get('x-forwarded-for');
-  const realIp = headerStore.get('x-real-ip');
-  const fallbackIp = 'unknown';
-  
-  let ip = forwardedFor ? forwardedFor.split(',')[0].trim() : realIp || fallbackIp;
-  if (identifier) {
-    ip = `${identifier}-${ip}`;
-  }
-
-  const now = Date.now();
-  const entry = rateLimit.get(ip);
-
-  // Periodically clean up old entries to prevent memory leaks in long-running processes
-  if (rateLimit.size > 10000) {
-      const now = Date.now();
-      for (const [key, value] of rateLimit.entries()) {
-          if (now > value.resetAt) {
-              rateLimit.delete(key);
-          }
-      }
-  }
-
-  if (!entry || now > entry.resetAt) {
-    rateLimit.set(ip, { count: 1, resetAt: now + windowMs });
-    return { success: true, remaining: limit - 1 };
-  }
-
-  entry.count++;
-  if (entry.count > limit) {
-    return { success: false, remaining: 0 };
-  }
-  return { success: true, remaining: limit - entry.count };
+  const ip = headerStore.get("x-forwarded-for")?.split(",")[0].trim() || headerStore.get("x-real-ip") || "unknown";
+  return consume(identifier ? `${identifier}-${ip}` : ip, limit, windowMs);
 }

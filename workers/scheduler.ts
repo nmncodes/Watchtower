@@ -1,81 +1,34 @@
-import { getMonitorChecksQueue } from '../lib/queue/queues';
-import type { CheckRequestJob } from '../lib/queue/queues';
-import { prisma } from '../lib/prisma';
-import { createRedisConnection } from '../lib/queue/connection';
+import { enqueueDue } from '../lib/queue/enqueue';
+import { finishUp } from '../lib/monitor-checker';
+import { onShutdown } from './lifecycle';
 
-const MIN_EFFECTIVE_INTERVAL_SECONDS = Number(
-  process.env.MONITOR_MIN_EFFECTIVE_INTERVAL_SECONDS ?? "30"
-);
+/** Cheap to ask, because only monitors that are due are read. */
+const TICK_MS = 10_000;
 
-// We still need a redis connection to ensure the queue can connect
-// Initializes background connection for periodic monitor schedule runner
-createRedisConnection();
+let current: Promise<void> | null = null;
 
-async function runSchedule() {
+async function tick() {
   try {
-    const now = new Date();
-    
-    const monitors = await prisma.monitor.findMany({
-      where: { status: { not: "PAUSED" } },
-      include: {
-        dependencies: { select: { id: true } },
-      },
-    });
-
-    const due = monitors.filter((m) => {
-      if (!m.lastCheckAt) return true;
-      const elapsed = (now.getTime() - m.lastCheckAt.getTime()) / 1000;
-      const effectiveInterval = Math.max(
-        m.interval,
-        MIN_EFFECTIVE_INTERVAL_SECONDS
-      );
-      return elapsed >= effectiveInterval;
-    });
-
-    if (due.length > 0) {
-      const queue = getMonitorChecksQueue();
-      const jobs = due.map((m) => {
-        const payload: CheckRequestJob = {
-          monitorId: m.id,
-          url: m.url,
-          region: m.region,
-          name: m.name,
-          userId: m.userId,
-          interval: m.interval,
-          dependencyIds: m.dependencies.map((d) => d.id),
-        };
-        return {
-          name: 'scheduled-check',
-          data: payload,
-          opts: {
-            jobId: `cron-${m.id}-${now.getTime()}`,
-            removeOnComplete: true,
-            removeOnFail: true,
-          }
-        };
-      });
-
-      await queue.addBulk(jobs);
-      console.log(`[scheduler] Enqueued ${due.length} due monitors at ${now.toISOString()}`);
-    }
+    const queued = await enqueueDue();
+    if (queued) console.log(`[scheduler] Queued ${queued} due monitors`);
+    await finishUp(Date.now() + TICK_MS);
   } catch (error) {
-    console.error("[scheduler] Failed to run schedule:", error);
+    console.error('[scheduler] Failed to run schedule:', error);
   }
 }
 
-console.log('[scheduler] Started internal clock (checking every 30s)...');
+function run() {
+  // A slow round is not a reason to start a second one alongside it.
+  current ??= tick().finally(() => {
+    current = null;
+  });
+}
 
-// Run immediately on boot
-runSchedule();
+console.log(`[scheduler] Started internal clock (checking every ${TICK_MS / 1000}s)...`);
+run();
+const interval = setInterval(run, TICK_MS);
 
-// Run every 30 seconds
-const interval = setInterval(runSchedule, 30000);
-
-const shutdown = async () => {
-  console.log('[scheduler] Shutting down...');
+onShutdown('scheduler', async () => {
   clearInterval(interval);
-  process.exit(0);
-};
-
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+  await current;
+});

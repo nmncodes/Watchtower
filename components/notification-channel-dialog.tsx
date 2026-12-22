@@ -21,10 +21,19 @@ import {
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 
+type ChannelType = 'EMAIL' | 'SLACK' | 'DISCORD' | 'WEBHOOK';
+
+const TARGET: Record<ChannelType, { label: string; placeholder: string; help?: string }> = {
+  EMAIL: { label: 'Email address', placeholder: 'alerts@example.com' },
+  SLACK: { label: 'Slack webhook URL', placeholder: 'https://hooks.slack.com/services/...', help: 'In Slack: create an app, turn on Incoming Webhooks, add one to a channel and paste its URL here.' },
+  DISCORD: { label: 'Discord webhook URL', placeholder: 'https://discord.com/api/webhooks/...', help: 'In Discord: channel settings, Integrations, Webhooks, New Webhook, Copy Webhook URL.' },
+  WEBHOOK: { label: 'Webhook URL', placeholder: 'https://example.com/alerts', help: 'Receives a POST with JSON: the event, the monitor, and the diagnosis.' },
+};
+
 interface NotificationChannelData {
   id?: string;
   name: string;
-  type: 'EMAIL' | 'WEBHOOK';
+  type: ChannelType;
   target: string;
   enabled: boolean;
 }
@@ -46,7 +55,7 @@ export function NotificationChannelDialog({
   const [loading, setLoading] = useState(false);
 
   const [name, setName] = useState('');
-  const [type, setType] = useState<'EMAIL' | 'WEBHOOK'>('EMAIL');
+  const [type, setType] = useState<ChannelType>('EMAIL');
   const [target, setTarget] = useState('');
 
   useEffect(() => {
@@ -114,7 +123,7 @@ export function NotificationChannelDialog({
             <Label>Type</Label>
             <Select
               value={type}
-              onValueChange={(v) => setType(v as 'EMAIL' | 'WEBHOOK')}
+              onValueChange={(v) => setType(v as ChannelType)}
               disabled={isEdit}
             >
               <SelectTrigger className="w-full">
@@ -122,6 +131,8 @@ export function NotificationChannelDialog({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="EMAIL">Email</SelectItem>
+                <SelectItem value="SLACK">Slack</SelectItem>
+                <SelectItem value="DISCORD">Discord</SelectItem>
                 <SelectItem value="WEBHOOK">Webhook</SelectItem>
               </SelectContent>
             </Select>
@@ -129,23 +140,15 @@ export function NotificationChannelDialog({
 
           <div>
             <Label htmlFor="nc-target">
-              {type === 'EMAIL' ? 'Email Address' : 'Webhook URL'}
+              {TARGET[type].label}
             </Label>
             <Input
               id="nc-target"
-              placeholder={
-                type === 'EMAIL'
-                  ? 'alerts@example.com'
-                  : 'https://hooks.slack.com/...'
-              }
+              placeholder={TARGET[type].placeholder}
               value={target}
               onChange={(e) => setTarget(e.target.value)}
             />
-            {type === 'WEBHOOK' && (
-              <p className="text-xs text-muted-foreground mt-1">
-                Receives a POST with JSON body containing event, monitor, and details.
-              </p>
-            )}
+            {TARGET[type].help && <p className="text-xs text-muted-foreground mt-1">{TARGET[type].help}</p>}
           </div>
         </div>
 

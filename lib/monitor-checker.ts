@@ -4,13 +4,16 @@ import type {
   MonitorStatus,
   ProbeErrorType,
 } from "@/lib/generated/prisma/client";
-import { sendNotifications } from "@/lib/notifications";
-import crypto from "crypto";
-import { findRootCause } from "./graph-utils";
-import {WRITE_ONLY_ON_CHANGE , FORCE_WRITE_INTERVAL } from "@/lib/config";
-import { isSSRFSafeUrl } from "@/lib/ssrf";
+import { assertPublicUrl } from "@/lib/ssrf";
+import { ingestCheck, type IngestOutcome } from "@/lib/ingest";
+import { evaluateObjectives, recoverFollowUps, settleOpenedIncident, settleResolvedIncident } from "@/lib/incidents";
+import { flushDeliveries, pruneHousekeeping } from "@/lib/deliveries";
+import { creditsRemaining, globalping, loadProbeState, probesAvailable, saveProbeState, scoutCount } from "@/lib/globalping";
+import { claimDue, type DueMonitor } from "@/lib/schedule";
+import { recordMissedHeartbeat } from "@/lib/heartbeat";
+import { STATE, writeState } from "@/lib/system-state";
+import { pickScouts, type Phases } from "@/lib/engine";
 
-// by claude
 export interface CheckResult {
   status: CheckStatus;
   responseTime: number;
@@ -24,6 +27,8 @@ export interface RegionCheckResult extends CheckResult {
   region: string;
   errorType: ProbeErrorType;
   source: "edge" | "local";
+  /** where the time went, when the probe network reports it */
+  phases?: Phases | null;
 }
 
 export interface AggregatedCheckResult extends CheckResult {
@@ -33,31 +38,17 @@ export interface AggregatedCheckResult extends CheckResult {
   upVotes: number;
   quorum: number;
   totalRegions: number;
+  /** certificate expiry in epoch ms, when a probe saw a certificate */
+  tlsExpiresAt?: number | null;
 }
 
 interface CheckMonitorResult {
   monitorId: string;
-  check:
-    | {
-        id: string;
-        status: CheckStatus;
-        responseTime: number;
-        code: number | null;
-        redirectStatus: number | null;
-        finalUrl: string | null;
-        createdAt: Date;
-        regionResults: {
-          region: string;
-          status: CheckStatus;
-          responseTime: number;
-          code: number | null;
-          errorType: ProbeErrorType;
-          createdAt: Date;
-        }[];
-      }
-    | null;
   newStatus: MonitorStatus;
-  quorum?: {
+  statusChanged: boolean;
+  responseTime: number;
+  code: number | null;
+  quorum: {
     downVotes: number;
     degradedVotes: number;
     upVotes: number;
@@ -66,22 +57,8 @@ interface CheckMonitorResult {
   };
 }
 
-interface CheckMonitorOptions {
-  skipMonitorUpdate?: boolean;
-}
 
-interface MonitorSnapshot {
-  id: string;
-  status: MonitorStatus;
-  url: string;
-  region: string;
-  name: string;
-  userId: string;
-  lastCheckAt: Date | null;
-}
-
-const MIN_EFFECTIVE_INTERVAL_SECONDS = Number(process.env.MONITOR_MIN_EFFECTIVE_INTERVAL_SECONDS ?? "30");
-const MAX_CONCURRENT_CHECKS = Number(process.env.MONITOR_MAX_CONCURRENT_CHECKS ?? "4");
+const MAX_CONCURRENT_CHECKS = Number(process.env.MONITOR_MAX_CONCURRENT_CHECKS ?? "10");
 const DEFAULT_RETRY_AFTER_SECONDS = Number(process.env.MONITOR_DEFAULT_RETRY_AFTER_SECONDS ?? "60");
 const CHECK_TIMEOUT_MS = Number(process.env.MONITOR_CHECK_TIMEOUT_MS ?? "10000");
 const DISTRIBUTED_REGIONS = (process.env.MONITOR_DISTRIBUTED_REGIONS ?? "USA,Europe,India,Australia,Africa")
@@ -101,42 +78,24 @@ const DOWN_QUORUM_RATIO = clampNumber(
   0.5,
   1
 );
-export const DOWN_ALERT_CONSECUTIVE_CHECKS = Math.max(
-  1,
-  Number(process.env.MONITOR_DOWN_ALERT_CONSECUTIVE_CHECKS ?? "2")
-);
 const ENDPOINT_FALLBACK_ENABLED = process.env.MONITOR_ENDPOINT_FALLBACK_ENABLED !== "false";
 const ENDPOINT_FALLBACK_PATHS = (process.env.MONITOR_ENDPOINT_FALLBACK_PATHS ?? "/health,/status")
   .split(",")
   .map((entry) => entry.trim())
   .filter(Boolean)
   .map((entry) => (entry.startsWith("/") ? entry : `/${entry}`));
-const INTERVAL_JITTER_ENABLED = process.env.MONITOR_INTERVAL_JITTER_ENABLED !== "false";
-const INTERVAL_JITTER_MIN_SECONDS = Number(process.env.MONITOR_INTERVAL_JITTER_MIN_SECONDS ?? "5");
-const INTERVAL_JITTER_MAX_SECONDS = Number(process.env.MONITOR_INTERVAL_JITTER_MAX_SECONDS ?? "15");
 const RATE_LIMIT_429_POLICY = get429Policy(process.env.MONITOR_429_POLICY);
 
 // ─── Globalping Integration Config ──────────────────────────────────────────
-const GLOBALPING_ENABLED = process.env.GLOBALPING_ENABLED !== "false";
-const GLOBALPING_API_TOKEN = process.env.GLOBALPING_API_TOKEN?.trim() || null;
 const GLOBALPING_TIMEOUT_MS = 6000;
 
 // Cloudflare worker endpoints (commented out in favor of Globalping)
-// const REGION_PROBE_ENDPOINTS = parseRegionProbeEndpoints(process.env.MONITOR_REGION_PROBE_ENDPOINTS);
+// const REGION_PROBE_ENDPOINTS = parseRegionStringMap(process.env.MONITOR_REGION_PROBE_ENDPOINTS);
 const REGION_PROBE_ENDPOINTS: Record<string, string> = {};
 const REGION_PROBE_AUTH_TOKEN = process.env.MONITOR_REGION_PROBE_AUTH_TOKEN;
 const REGION_PROBE_AUTH_TOKENS = parseRegionProbeAuthTokens(
   process.env.MONITOR_REGION_PROBE_AUTH_TOKENS
 );
-const MONITOR_UPDATE_BATCH_SIZE = Math.max(
-  1,
-  Number(process.env.MONITOR_UPDATE_BATCH_SIZE ?? "67")
-);
-
-// Host-level cooldown when upstream answers with 429/Retry-After.
-const hostCooldownUntil = new Map<string, number>();
-
-const checksSinceLastWrite  = new Map<string , number>() ; 
 
 type RateLimit429Policy = "UP" | "DEGRADED" | "DOWN";
 
@@ -167,10 +126,6 @@ function parseRegionStringMap(raw: string | undefined): Record<string, string> {
   }
 }
 
-function parseRegionProbeEndpoints(raw: string | undefined): Record<string, string> {
-  return parseRegionStringMap(raw);
-}
-
 function parseRegionProbeAuthTokens(raw: string | undefined): Record<string, string> {
   return parseRegionStringMap(raw);
 }
@@ -199,14 +154,6 @@ function getDistributedRegions(fallbackRegion: string): string[] {
   return deduped;
 }
 
-function getHostFromUrl(url: string): string | null {
-  try {
-    return new URL(url).host.toLowerCase();
-  } catch {
-    return null;
-  }
-}
-
 function parseRetryAfterSeconds(retryAfterHeader: string | null): number | null {
   if (!retryAfterHeader) return null;
 
@@ -222,28 +169,6 @@ function parseRetryAfterSeconds(retryAfterHeader: string | null): number | null 
   }
 
   return null;
-}
-
-function applyHostCooldown(url: string, retryAfterSeconds: number | null) {
-  const host = getHostFromUrl(url);
-  if (!host) return;
-  const backoffSeconds = (retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS) >> 1;
-  hostCooldownUntil.set(host, Date.now() + backoffSeconds * 1000);
-}
-
-function isHostCoolingDown(url: string): boolean {
-  const host = getHostFromUrl(url);
-  if (!host) return false;
-
-  const until = hostCooldownUntil.get(host);
-  if (!until) return false;
-
-  if (Date.now() >= until) {
-    hostCooldownUntil.delete(host);
-    return false;
-  }
-
-  return true;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -294,23 +219,27 @@ function classifyProbeError(error: unknown): ProbeErrorType {
     return "TIMEOUT";
   }
 
-  const message =
-    error instanceof Error
-      ? error.message.toLowerCase()
-      : String(error ?? "").toLowerCase();
+  // fetch() reports everything as "fetch failed" and hides the reason in `cause`.
+  const cause = error instanceof Error ? (error.cause as { code?: string; message?: string } | undefined) : undefined;
+  const message = [error instanceof Error ? error.message : String(error ?? ""), cause?.code, cause?.message]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
 
   if (message.includes("timed out") || message.includes("timeout")) {
     return "TIMEOUT";
   }
-  if (message.includes("enotfound") || message.includes("dns")) {
+  if (message.includes("enotfound") || message.includes("eai_again") || message.includes("dns") || message.includes("nxdomain")) {
     return "DNS";
   }
-  if (message.includes("tls") || message.includes("ssl") || message.includes("certificate")) {
+  if (/\b(tls|ssl|cert)|certificate|self.signed/.test(message)) {
     return "TLS";
   }
   if (
     message.includes("econnrefused") ||
     message.includes("econnreset") ||
+    message.includes("ehostunreach") ||
+    message.includes("refused") ||
     message.includes("network") ||
     message.includes("fetch failed")
   ) {
@@ -456,6 +385,8 @@ async function probeUrlOnce(url: string): Promise<ProbeResult> {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS);
       try {
+        // Checked on every hop: a public URL can redirect to a private one.
+        await assertPublicUrl(currentUrl);
         res = await fetch(currentUrl, {
           method: "GET",
           signal: controller.signal,
@@ -482,6 +413,8 @@ async function probeUrlOnce(url: string): Promise<ProbeResult> {
         clearTimeout(timeout);
       }
 
+      // Only the status and headers matter. Dropping the body frees the socket.
+      await res.body?.cancel().catch(() => undefined);
       if (res.status < 300 || res.status >= 400) break;
       const location = res.headers.get("location");
       if (!location || redirectCount === 5) break;
@@ -520,33 +453,6 @@ async function probeUrlOnce(url: string): Promise<ProbeResult> {
       errorType: classifyProbeError(error),
     };
   }
-}
-
-function sanitizeJitterBound(value: number, fallback: number): number {
-  if (!Number.isFinite(value)) return fallback;
-  return Math.max(0, Math.floor(value));
-}
-
-function hashString(input: string): number {
-  let hash = 0;
-  for (let i = 0; i < input.length; i += 1) {
-    hash = (hash << 5) - hash + input.charCodeAt(i);
-    hash |= 0;
-  }
-  return hash >>> 0;
-}
-
-function getIntervalJitterSeconds(monitorId: string, lastCheckAt: Date): number {
-  if (!INTERVAL_JITTER_ENABLED) return 0;
-
-  const min = sanitizeJitterBound(INTERVAL_JITTER_MIN_SECONDS, 5);
-  const max = Math.max(min, sanitizeJitterBound(INTERVAL_JITTER_MAX_SECONDS, 15));
-  if (max === 0) return 0;
-  if (min === max) return min;
-
-  const span = max - min + 1;
-  const cycleSeed = `${monitorId}:${Math.floor(lastCheckAt.getTime() / 1000)}`;
-  return min + (hashString(cycleSeed) % span);
 }
 
 async function pingUrlDetailed(url: string): Promise<ProbeResult> {
@@ -806,10 +712,8 @@ function mapRegionToGlobalpingLocation(region: string): GlobalpingLocation {
   return { continent: "NA" };
 }
 
-let lastGlobalpingRateLimitRemaining: number | null = null;
-
 export function getGlobalpingRateLimitRemaining(): number | null {
-  return lastGlobalpingRateLimitRemaining;
+  return creditsRemaining();
 }
 
 interface GlobalpingProbeResult {
@@ -823,16 +727,86 @@ interface GlobalpingProbeResult {
   result?: {
     status?: string;
     statusCode?: number;
-    timings?: { total?: number };
+    timings?: {
+      total?: number;
+      dns?: number | null;
+      tcp?: number | null;
+      tls?: number | null;
+      firstByte?: number | null;
+      download?: number | null;
+    };
+    tls?: { authorized?: boolean; error?: string; expiresAt?: string } | null;
+    failureSource?: string;
     rawOutput?: string;
     headers?: Record<string, string>;
   };
 }
 
+/**
+ * Pairs each requested region with the probe that ran there. Globalping does
+ * not promise to return results in request order, so match on location rather
+ * than position. Regions nobody measured are left out instead of guessed.
+ */
+export function matchProbesToRegions(
+  regions: string[],
+  results: GlobalpingProbeResult[]
+): { region: string; item: GlobalpingProbeResult }[] {
+  const unused = [...results];
+  const matched: { region: string; item: GlobalpingProbeResult }[] = [];
+  for (const region of regions) {
+    const want = mapRegionToGlobalpingLocation(region);
+    const index = unused.findIndex(
+      ({ probe }) => probe?.continent === want.continent && (!want.country || probe?.country === want.country)
+    );
+    if (index === -1) continue;
+    matched.push({ region, item: unused.splice(index, 1)[0] });
+  }
+  return matched;
+}
+
+export function readGlobalpingResult(region: string, item: GlobalpingProbeResult, url: string): RegionCheckResult | null {
+  const res = item.result;
+  // The probe itself went away or broke. That says nothing about the target.
+  if (!res || res.status === "offline" || res.status === "in-progress" || res.failureSource === "internal") {
+    return null;
+  }
+
+  const base = { region, retryAfterSeconds: null, redirectStatus: null, finalUrl: url, source: "edge" as const };
+  const rawCode = typeof res.statusCode === "number" ? res.statusCode : null;
+  const responseTime = Math.max(1, Math.round(res.timings?.total ?? 0));
+
+  if (rawCode === null) {
+    const errorType = res.failureSource === "resolver" ? "DNS" : classifyProbeError(res.rawOutput);
+    return { ...base, status: "DOWN", responseTime, code: null, errorType: errorType === "UNKNOWN" ? "CONNECT" : errorType };
+  }
+  // The server answered, but every browser would stop at a certificate warning.
+  if (res.tls && res.tls.authorized === false) {
+    return { ...base, status: "DOWN", responseTime, code: null, errorType: "TLS" };
+  }
+
+  const status = classifyHttpStatus(rawCode, responseTime, res.headers);
+  const t = res.timings;
+  return {
+    ...base,
+    status,
+    responseTime,
+    code: status === "UP" && rawCode === 403 ? 200 : rawCode,
+    errorType: status === "DOWN" ? "HTTP" : "NONE",
+    phases: t
+      ? { dns: t.dns ?? 0, tcp: t.tcp ?? 0, tls: t.tls ?? 0, ttfb: t.firstByte ?? 0, download: t.download ?? 0 }
+      : null,
+  };
+}
+
+interface GlobalpingMeasurement {
+  regionResults: RegionCheckResult[];
+  tlsExpiresAt: number | null;
+}
+
 async function probeViaGlobalping(
   url: string,
   regions: string[]
-): Promise<RegionCheckResult[] | null> {
+): Promise<GlobalpingMeasurement | null> {
   try {
     const parsed = new URL(url);
     const target = parsed.hostname;
@@ -844,16 +818,9 @@ async function probeViaGlobalping(
 
     const locations = regions.map((region) => mapRegionToGlobalpingLocation(region));
 
-    const postHeaders: Record<string, string> = {
-      "content-type": "application/json",
-    };
-    if (GLOBALPING_API_TOKEN) {
-      postHeaders.authorization = `Bearer ${GLOBALPING_API_TOKEN}`;
-    }
-
-    const postRes = await fetch("https://api.globalping.io/v1/measurements", {
+    const postRes = await globalping("/measurements", {
       method: "POST",
-      headers: postHeaders,
+      headers: { "content-type": "application/json" },
       body: JSON.stringify({
         type: "http",
         target,
@@ -872,14 +839,7 @@ async function probeViaGlobalping(
       }),
     });
 
-    if (!postRes.ok) {
-      return null;
-    }
-
-    const remainingHdr = postRes.headers.get("x-ratelimit-remaining");
-    if (remainingHdr !== null) {
-      lastGlobalpingRateLimitRemaining = Number(remainingHdr);
-    }
+    if (!postRes) return null;
 
     const postData = (await postRes.json()) as { id?: string } | null;
     const measurementId = postData?.id;
@@ -891,15 +851,8 @@ async function probeViaGlobalping(
 
     while (Date.now() - startTime < GLOBALPING_TIMEOUT_MS) {
       await sleep(500);
-      const getRes = await fetch(
-        `https://api.globalping.io/v1/measurements/${measurementId}`,
-        {
-          headers: GLOBALPING_API_TOKEN
-            ? { authorization: `Bearer ${GLOBALPING_API_TOKEN}` }
-            : {},
-        }
-      );
-      if (getRes.ok) {
+      const getRes = await globalping(`/measurements/${measurementId}`, {}, 4000);
+      if (getRes) {
         const data = (await getRes.json()) as { status?: string; results?: GlobalpingProbeResult[] } | null;
         if (data && data.status === "finished") {
           measurementData = data;
@@ -916,48 +869,136 @@ async function probeViaGlobalping(
       return null;
     }
 
-    const rawResults = measurementData.results;
-    return regions.map((region, idx) => {
-      const probeItem = rawResults[idx] ?? rawResults[0];
-      const res = probeItem?.result;
-      const rawCode = typeof res?.statusCode === "number" ? res.statusCode : null;
-      const responseTime = Math.max(1, Math.round(res?.timings?.total ?? 0));
-      const status: CheckStatus =
-        rawCode !== null
-          ? classifyHttpStatus(rawCode, responseTime, res?.headers)
-          : "DOWN";
-      const code = status === "UP" && rawCode === 403 ? 200 : rawCode;
+    const { results } = measurementData;
+    const regionResults = matchProbesToRegions(regions, results)
+      .map(({ region, item }) => readGlobalpingResult(region, item, url))
+      .filter((r): r is RegionCheckResult => r !== null);
 
-      return {
-        region,
-        status,
-        responseTime,
-        code,
-        retryAfterSeconds: null,
-        redirectStatus: null,
-        finalUrl: url,
-        errorType: status === "DOWN" ? (code ? "HTTP" : "CONNECT") : "NONE",
-        source: "edge" as const,
-      };
-    });
+    const expiries = results
+      .map((item) => Date.parse(item.result?.tls?.expiresAt ?? ""))
+      .filter((ms) => Number.isFinite(ms));
+
+    return { regionResults, tlsExpiresAt: expiries.length ? Math.min(...expiries) : null };
   } catch {
     return null;
   }
 }
 
-export async function runDistributedCheck(url: string, fallbackRegion: string): Promise<AggregatedCheckResult> {
+/** Label for checks made from wherever this process runs. */
+export const LOCAL_REGION = "Local";
+
+export interface CheckOptions {
+  /** something failed last time, so ask every region */
+  thorough?: boolean;
+  expectBody?: string | null;
+  acceptStatus?: number | null;
+}
+
+/** Which regions the next scouts should come from. */
+let turn = Math.floor(Math.random() * 1000);
+
+/** Applies this monitor's own idea of what counts as up. */
+function applyExpectations(results: RegionCheckResult[], options: CheckOptions): RegionCheckResult[] {
+  const { acceptStatus } = options;
+  if (!acceptStatus) return results;
+  return results.map((r) => (r.code === acceptStatus ? { ...r, status: "UP" as const, errorType: "NONE" as const } : r));
+}
+
+const BODY_LIMIT = 1024 * 1024;
+
+/** Fetches the page from here and looks for the text. Follows redirects, checking each hop. */
+export async function pageContains(url: string, text: string): Promise<boolean | null> {
+  try {
+    let current = url;
+    for (let hop = 0; hop <= 5; hop += 1) {
+      await assertPublicUrl(current);
+      const res = await fetch(current, { redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
+      const location = res.status >= 300 && res.status < 400 ? res.headers.get("location") : null;
+      if (location) {
+        await res.body?.cancel();
+        current = new URL(location, current).toString();
+        continue;
+      }
+      if (!res.body) return false;
+      const decoder = new TextDecoder();
+      let seen = "";
+      let read = 0;
+      for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+        read += chunk.byteLength;
+        seen += decoder.decode(chunk, { stream: true });
+        if (seen.includes(text)) return true;
+        // The match may straddle two chunks, so keep the tail.
+        seen = seen.slice(-text.length);
+        if (read > BODY_LIMIT) break;
+      }
+      return false;
+    }
+    return null;
+  } catch {
+    // Not reachable from here. The regions have already said whether it is up.
+    return null;
+  }
+}
+
+async function verdict(
+  url: string,
+  measured: { regionResults: RegionCheckResult[]; tlsExpiresAt: number | null },
+  options: CheckOptions
+): Promise<AggregatedCheckResult> {
+  const aggregate = { ...aggregateRegionResults(measured.regionResults), tlsExpiresAt: measured.tlsExpiresAt };
+  if (!options.expectBody || aggregate.status !== "UP") return aggregate;
+  if ((await pageContains(url, options.expectBody)) !== false) return aggregate;
+  const regionResults = measured.regionResults.map((r) => ({ ...r, status: "DOWN" as const, errorType: "CONTENT" as const }));
+  return { ...aggregateRegionResults(regionResults), code: aggregate.code, tlsExpiresAt: measured.tlsExpiresAt };
+}
+
+/**
+ * Checks a URL and returns one verdict.
+ *
+ * While all is well it may send only a few scouts, to save probe credits. The
+ * moment any scout reports trouble, every remaining region is asked too, so
+ * bad news always rests on a full quorum.
+ */
+export async function runDistributedCheck(
+  url: string,
+  fallbackRegion: string,
+  options: CheckOptions = {}
+): Promise<AggregatedCheckResult> {
   const regions = getDistributedRegions(fallbackRegion);
 
-  if (GLOBALPING_ENABLED) {
-    const globalpingResults = await probeViaGlobalping(url, regions);
-    if (globalpingResults && globalpingResults.length > 0) {
-      return aggregateRegionResults(globalpingResults);
+  if (probesAvailable()) {
+    const count = options.thorough ? regions.length : scoutCount(regions.length);
+    const scouts = pickScouts(regions, count, turn++);
+    const first = scouts.length
+      ? await probeViaGlobalping(url, scouts)
+      : { regionResults: [await probeRegion(url, LOCAL_REGION)], tlsExpiresAt: null };
+
+    if (first && first.regionResults.length > 0) {
+      const seen = applyExpectations(first.regionResults, options);
+      const rest = regions.filter((region) => !scouts.includes(region));
+      if (!rest.length || seen.every((r) => r.status === "UP")) {
+        return verdict(url, { ...first, regionResults: seen }, options);
+      }
+      const others = await probeViaGlobalping(url, rest);
+      return verdict(
+        url,
+        {
+          regionResults: [...seen, ...applyExpectations(others?.regionResults ?? [], options)],
+          tlsExpiresAt: others?.tlsExpiresAt ?? first.tlsExpiresAt,
+        },
+        options
+      );
     }
   }
 
+  // Without a probe network, only one place is really being measured. Record it
+  // as that, rather than as five regions that all happen to agree.
+  const edgeRegions = regions.filter((region) => REGION_PROBE_ENDPOINTS[region]);
+  const sources = edgeRegions.length > 0 ? edgeRegions : [LOCAL_REGION];
+
   const settled = await mapWithConcurrency(
-    regions,
-    Math.max(1, Math.min(MAX_CONCURRENT_CHECKS, regions.length)),
+    sources,
+    Math.max(1, Math.min(MAX_CONCURRENT_CHECKS, sources.length)),
     (region) => probeRegion(url, region)
   );
 
@@ -967,7 +1008,7 @@ export async function runDistributedCheck(url: string, fallbackRegion: string): 
     }
 
     return {
-      region: regions[index],
+      region: sources[index],
       status: "DOWN" as const,
       responseTime: 0,
       code: null,
@@ -979,7 +1020,7 @@ export async function runDistributedCheck(url: string, fallbackRegion: string): 
     };
   });
 
-  return aggregateRegionResults(regionResults);
+  return verdict(url, { regionResults: applyExpectations(regionResults, options), tlsExpiresAt: null }, options);
 }
 
 async function mapWithConcurrency<T, R>(
@@ -1018,16 +1059,6 @@ async function mapWithConcurrency<T, R>(
  * Timeout after 10 seconds.
  */
 export async function pingUrl(url: string): Promise<CheckResult> {
-  if (!(await isSSRFSafeUrl(url))) {
-    return {
-      status: "DOWN",
-      responseTime: 0,
-      code: 403,
-      retryAfterSeconds: null,
-      redirectStatus: null,
-      finalUrl: null,
-    };
-  }
   const result = await pingUrlDetailed(url);
   return {
     status: result.status,
@@ -1039,211 +1070,49 @@ export async function pingUrl(url: string): Promise<CheckResult> {
   };
 }
 
+type Checkable = Pick<DueMonitor, "id" | "kind" | "url" | "region" | "interval" | "suspect" | "expectBody" | "acceptStatus">;
+
+export function checkOptions(monitor: Pick<Checkable, "suspect" | "expectBody" | "acceptStatus">): CheckOptions {
+  return { thorough: monitor.suspect, expectBody: monitor.expectBody, acceptStatus: monitor.acceptStatus };
+}
+
+/** A site asking for room gets it: its next check waits as long as it asked. */
+export function dueAfter(result: AggregatedCheckResult, intervalSeconds: number, at: Date): Date | undefined {
+  if (!result.regionResults.some((r) => r.code === 429)) return undefined;
+  const wait = Math.max(intervalSeconds, result.retryAfterSeconds ?? DEFAULT_RETRY_AFTER_SECONDS);
+  return new Date(at.getTime() + Math.min(wait, 6 * 3600) * 1000);
+}
+
+async function ingest(monitor: Checkable, result: AggregatedCheckResult) {
+  const at = new Date();
+  const outcome = await ingestCheck(monitor.id, result, at, dueAfter(result, monitor.interval, at));
+  return outcome && { outcome, result };
+}
+
 /**
- * Run a check for a single monitor: ping, record Check, update Monitor status,
- * and handle incident creation/resolution.
+ * Follow-up work once a batch of checks is stored: diagnose new incidents,
+ * announce recoveries, evaluate objectives. All of it only queues messages, so
+ * nothing here waits on a slow mail server.
  */
-async function checkMonitorForSnapshot(
-  monitor: MonitorSnapshot,
-  options: CheckMonitorOptions = {}
-): Promise<CheckMonitorResult> {
-  const monitorId = monitor.id;
-  const { skipMonitorUpdate = false } = options;
-
-  const result = await runDistributedCheck(monitor.url, monitor.region);
-
-  if (result.regionResults.some((regionResult) => regionResult.code === 429)) {
-    applyHostCooldown(monitor.url, result.retryAfterSeconds);
-  }
-
-  const newStatus: MonitorStatus =
-    result.status === 'UP' 
-    ? "UP" 
-    : result.status === 'DOWN'
-    ? "DOWN" 
-    : "DEGRADED";
-  
-  const previousStatus = monitor.status ; 
-  const statusChanged = previousStatus !== newStatus ;
-
-  let shouldWrite = true ; 
-
-  if(WRITE_ONLY_ON_CHANGE && !statusChanged && previousStatus !== 'DOWN' ){
-    shouldWrite = false ; 
-  }
-
-  // 1. Record the Check
-  let check = null ; 
-  console.log(
-  `[Monitor ${monitorId}] status=${newStatus} changed=${statusChanged} shouldWrite=${shouldWrite}`
-  );
-  if(shouldWrite) {
-   check = await prisma.check.create({
-    data: {
-      monitorId,
-      status: result.status,
-      responseTime: result.responseTime,
-      code: result.code,
-      redirectStatus: result.redirectStatus,
-      finalUrl: result.finalUrl,
-      regionResults: {
-        create: result.regionResults.map((regionResult) => ({
-          region: regionResult.region,
-          status: regionResult.status,
-          responseTime: regionResult.responseTime,
-          code: regionResult.code,
-          redirectStatus: regionResult.redirectStatus,
-          finalUrl: regionResult.finalUrl,
-          errorType: regionResult.errorType,
-        })),
-      },
-    },
-    include: {
-      regionResults: {
-        select: {
-          region: true,
-          status: true,
-          responseTime: true,
-          code: true,
-          errorType: true,
-          createdAt: true,
-        },
-      },
-    },
+async function settle(outcomes: IngestOutcome[]) {
+  await mapWithConcurrency(outcomes, 5, async (outcome) => {
+    try {
+      if (outcome.openedIncidentId) await settleOpenedIncident(outcome.openedIncidentId);
+      for (const id of outcome.resolvedIncidentIds) await settleResolvedIncident(id);
+      if (outcome.applied) await evaluateObjectives(outcome.monitorId);
+    } catch (error) {
+      console.error(`[incidents] Follow-up failed for ${outcome.name}, will retry:`, error);
+    }
   });
-  console.log(
-  `[Monitor ${monitorId}] WRITING check row`
-  );
-  }
-  else {
-  // only for dev purpose 
-  console.log(
-    `[Monitor ${monitorId}] SKIPPING check row`
-  );
-  }
+}
 
-
-  // 2. Update Monitor status & lastCheckAt
-  if (!skipMonitorUpdate) {
-    await prisma.monitor.update({
-      where: { id: monitorId },
-      data: { status: newStatus, lastCheckAt: new Date() },
-    });
-  }
-
-  const recentChecks = await prisma.check.findMany({
-    where: { monitorId },
-    orderBy: { createdAt: "desc" },
-    take: DOWN_ALERT_CONSECUTIVE_CHECKS + 1,
-    select: { status: true },
-  });
-
-  const recentWindow = recentChecks.slice(0, DOWN_ALERT_CONSECUTIVE_CHECKS);
-  const previousWindow = recentChecks.slice(1, DOWN_ALERT_CONSECUTIVE_CHECKS + 1);
-
-  const hasConfirmedConsecutiveDown =
-    recentWindow.length === DOWN_ALERT_CONSECUTIVE_CHECKS &&
-    recentWindow.every((c) => c.status === "DOWN");
-
-  const hadConfirmedConsecutiveDown =
-    previousWindow.length === DOWN_ALERT_CONSECUTIVE_CHECKS &&
-    previousWindow.every((c) => c.status === "DOWN");
-
-  // 4. Handle incidents
-  if (result.status === "DOWN") {
-    if (!hasConfirmedConsecutiveDown) {
-      return { monitorId, check, newStatus };
-    }
-
-    const rootCauseId = await findRootCause(monitorId);
-    const isRootCause = rootCauseId === monitorId;
-
-    // Check if there's already an open incident for this monitor
-    const openIncident = await prisma.$transaction(async (tx) => {
-      const existing = await tx.incident.findFirst({
-        where: {
-          monitorId,
-          status: { not: "RESOLVED" },
-        },
-      });
-
-      if (existing) return existing;
-
-      // Create a new incident
-      const timelineMessage = isRootCause 
-        ? `Monitor detected as DOWN (${result.downVotes}/${result.totalRegions} regions failing, quorum ${result.quorum}, HTTP ${result.code ?? "timeout"}, ${result.responseTime}ms avg)`
-        : `Suppressed: Awaiting upstream recovery from root cause monitor.`;
-
-      return tx.incident.create({
-        data: {
-          monitorId,
-          summary: `${monitor.name} is down`,
-          status: "INVESTIGATING",
-          timeline: {
-            create: {
-              status: "INVESTIGATING",
-              message: timelineMessage,
-            },
-          },
-        },
-      });
-    });
-
-    // Send DOWN notification only when crossing the consecutive-failure threshold.
-    if (!hadConfirmedConsecutiveDown && (statusChanged || !monitor.lastCheckAt || previousStatus === "DOWN")) {
-      if (isRootCause) {
-        sendNotifications(monitor.userId, {
-          monitorName: monitor.name,
-          monitorUrl: monitor.url,
-          event: "DOWN",
-          httpCode: result.code,
-          responseTime: result.responseTime,
-        }).catch((err) => console.error("Notification error:", err));
-      } else {
-        console.log(`[RCA] Suppressed DOWN alert for monitor ${monitorId} (Root cause: ${rootCauseId})`);
-      }
-    }
-  } else if (result.status === "UP") {
-    // Auto-resolve any open incidents for this monitor
-    const openIncidents = await prisma.incident.findMany({
-      where: {
-        monitorId , 
-        status: {not : "RESOLVED"} , 
-      },
-    });
-
-    for (const incident of openIncidents) {
-      await prisma.incident.update({
-        where: { id: incident.id },
-        data: {
-          status: "RESOLVED",
-          resolvedAt: new Date(),
-          timeline: {
-            create: {
-              status: "RESOLVED",
-              message: `Monitor is back UP (${result.upVotes}/${result.totalRegions} regions healthy, HTTP ${result.code ?? "n/a"}, ${result.responseTime}ms avg)`,
-            },
-          },
-        },
-      });
-    }
-
-    // Send recovery only if we actually resolved an open incident.
-    if (openIncidents.length > 0) {
-      sendNotifications(monitor.userId, {
-        monitorName: monitor.name,
-        monitorUrl: monitor.url,
-        event: "RECOVERY",
-        httpCode: result.code,
-        responseTime: result.responseTime,
-      }).catch((err) => console.error("Notification error:", err));
-    }
-  }
-
+function describe(outcome: IngestOutcome, result: AggregatedCheckResult): CheckMonitorResult {
   return {
-    monitorId,
-    check,
-    newStatus,
+    monitorId: outcome.monitorId,
+    newStatus: outcome.status,
+    statusChanged: outcome.statusChanged,
+    responseTime: result.responseTime,
+    code: result.code,
     quorum: {
       downVotes: result.downVotes,
       degradedVotes: result.degradedVotes,
@@ -1254,68 +1123,92 @@ async function checkMonitorForSnapshot(
   };
 }
 
+/** Check one monitor now, including any incident and alert work that follows. */
 export async function checkMonitor(monitorId: string): Promise<CheckMonitorResult | null> {
   const monitor = await prisma.monitor.findUnique({ where: { id: monitorId } });
-  if (!monitor || monitor.status === "PAUSED") return null;
+  if (!monitor || monitor.status === "PAUSED" || monitor.kind !== "HTTP") return null;
 
-  return checkMonitorForSnapshot(monitor);
+  await loadProbeState();
+  // Someone asked, so ask everywhere.
+  const result = await runDistributedCheck(monitor.url, monitor.region, { ...checkOptions(monitor), thorough: true });
+  const checked = await ingest(monitor, result);
+  await saveProbeState();
+  if (!checked) return null;
+  await settle([checked.outcome]);
+  await flushDeliveries(Date.now() + 10_000);
+  return describe(checked.outcome, checked.result);
+}
+
+export interface SweepSummary {
+  checked: number;
+  down: number;
+  failed: number;
+  /** true when time ran out with monitors still due; call again */
+  more: boolean;
+  delivered: number;
 }
 
 /**
- * Check all monitors that are due (not PAUSED, and last check older than their interval + jitter).
+ * Works through everything that is due until it is done or out of time.
+ *
+ * Any number of these can run at once. If one call cannot keep up, point a
+ * second cron job at the same URL and the two will share the work.
  */
-export async function checkAllDueMonitors() {
-  const now = new Date();
+export async function runDueChecks(budgetMs = 45_000): Promise<SweepSummary> {
+  const deadline = Date.now() + budgetMs;
+  // Enough time to finish a batch already claimed, alerts included.
+  const lastCall = deadline - Math.min(15_000, budgetMs / 3);
+  const batchSize = MAX_CONCURRENT_CHECKS * 2;
+  const summary: SweepSummary = { checked: 0, down: 0, failed: 0, more: false, delivered: 0 };
 
-  const monitors = await prisma.monitor.findMany({
-    where: {
-      status: { not: "PAUSED" },
-    },
-  });
+  await loadProbeState();
+  while (Date.now() < lastCall) {
+    const batch = await claimDue(batchSize);
+    if (!batch.length) break;
 
+    // People often monitor the same address. Ask once, tell everyone.
+    const shared = new Map<string, Promise<AggregatedCheckResult>>();
+    const probeOnce = (m: DueMonitor) => {
+      const options = checkOptions(m);
+      const key = JSON.stringify([m.url, m.region, options.expectBody, options.acceptStatus]);
+      const running = shared.get(key);
+      if (running) return running;
+      const thorough = batch.some((other) => other.url === m.url && other.suspect);
+      const started = runDistributedCheck(m.url, m.region, { ...options, thorough });
+      shared.set(key, started);
+      return started;
+    };
 
-  const due = monitors.filter((m) => {
-    if (isHostCoolingDown(m.url)) return false;
-    if (!m.lastCheckAt) return true; // never checked
-    const elapsed = (now.getTime() - m.lastCheckAt.getTime()) / 1000;
-    const effectiveInterval = Math.max(m.interval, MIN_EFFECTIVE_INTERVAL_SECONDS);
-    const jitterSeconds = getIntervalJitterSeconds(m.id, m.lastCheckAt);
-    return elapsed >= effectiveInterval + jitterSeconds;
-  });
-
-  const results = await mapWithConcurrency(
-    due,
-    MAX_CONCURRENT_CHECKS,
-    (m) => checkMonitorForSnapshot(m, { skipMonitorUpdate: true })
-  );
-
-  const successfulResults = results
-    .filter((entry): entry is PromiseFulfilledResult<CheckMonitorResult> => entry.status === "fulfilled")
-    .map((entry) => entry.value);
-
-  for (let i = 0; i < successfulResults.length; i += MONITOR_UPDATE_BATCH_SIZE) {
-    const batch = successfulResults.slice(i, i + MONITOR_UPDATE_BATCH_SIZE);
-
-    await prisma.$transaction(
-      batch.map(({ monitorId, newStatus }) =>
-        prisma.monitor.update({
-          where: { id: monitorId },
-          data: {
-            status: newStatus,
-            lastCheckAt: now,
-          },
-        })
-      )
+    const results = await mapWithConcurrency(batch, MAX_CONCURRENT_CHECKS, async (monitor) =>
+      monitor.kind === "HEARTBEAT"
+        ? recordMissedHeartbeat(monitor.id).then((outcome) => outcome && { outcome })
+        : ingest(monitor, await probeOnce(monitor))
     );
-  }
 
-  return {
-    total: monitors.length,
-    checked: due.length,
-    results: results.map((r, i) => ({
-      monitorId: due[i].id,
-      name: due[i].name,
-      outcome: r.status === "fulfilled" ? r.value : r.reason?.message,
-    })),
-  };
+    const outcomes = results.flatMap((r) => (r.status === "fulfilled" && r.value ? [r.value.outcome] : []));
+    for (const r of results) {
+      if (r.status === "rejected") console.error("[checks] A check could not be stored, will retry when its claim lapses:", r.reason);
+    }
+    await settle(outcomes);
+    summary.checked += batch.length;
+    summary.down += outcomes.filter((o) => o.status === "DOWN").length;
+    summary.failed += results.filter((r) => r.status === "rejected").length;
+    summary.more = batch.length === batchSize;
+  }
+  await saveProbeState();
+
+  await finishUp(deadline);
+  summary.delivered = (await flushDeliveries(deadline)).sent;
+  return summary;
+}
+
+/** Chores for whichever process gets here: leftovers, old rows, and a sign of life. */
+export async function finishUp(deadline: number): Promise<void> {
+  try {
+    await recoverFollowUps();
+    if (Date.now() < deadline) await pruneHousekeeping();
+    await writeState(STATE.scheduler, { ranAt: new Date().toISOString() });
+  } catch (error) {
+    console.error("[checks] Housekeeping failed:", error);
+  }
 }

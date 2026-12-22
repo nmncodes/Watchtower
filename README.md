@@ -1,6 +1,8 @@
 # Watchtower
 
-**Open-source uptime monitoring and incident management platform.** Track your website and API availability in real-time, get instant notifications when things go down, and share public status pages with your users.
+**Uptime monitoring that tells you what broke, not just that something did.** Watchtower checks your sites from five continents, works out the root cause of an outage from the evidence, and lets you replay it minute by minute.
+
+**[Replay an outage at /demo](https://watchtower.codes/demo)** (no account needed). It runs the real engine on a simulated ticket shop.
 
 Built with **Next.js 16**, **Prisma**, **Neon PostgreSQL**, and **shadcn/ui**.
 
@@ -8,6 +10,7 @@ Built with **Next.js 16**, **Prisma**, **Neon PostgreSQL**, and **shadcn/ui**.
 
 ## Table of Contents
 
+- [What makes it different](#what-makes-it-different)
 - [Features](#features)
 - [Tech Stack](#tech-stack)
 - [Architecture](#architecture)
@@ -38,17 +41,47 @@ Built with **Next.js 16**, **Prisma**, **Neon PostgreSQL**, and **shadcn/ui**.
 
 ---
 
+## What makes it different
+
+**One alert, with the cause.** When a database takes two services down, you get one message: the database is down, here is the evidence, here is what it took with it. The other two stay quiet.
+
+**A War Room you can rewind.** Every service on one timeline, one line per region. Drag back through an outage and the whole screen, including the diagnosis, shows what was known at that moment.
+
+**It keeps working when things break.** Three checkers were killed with `SIGKILL` 61 times in a minute while sites went up and down and the webhook failed one time in five. All 29 outages and recoveries were announced, none twice (`pnpm chaos`). Finding what is due takes about 5 ms with 1,000 monitors or 100,000 (`pnpm loadtest`).
+
+**Exact numbers on a small database.** Each check folds into a mergeable latency sketch, and status is stored as a timeline. Replaying 30 days of one monitor with one 100-minute outage (`pnpm bench`):
+
+| | Rows kept | Uptime shown | p95 shown |
+|---|---|---|---|
+| Write every check | 17,286 | 99.75% | 559 ms |
+| Write only on change (Watchtower v1) | 54 | **22.2%** | not available |
+| Rollups and timeline (v2) | 1,228 | 99.75% | 561 ms |
+
+**Diagnosis you can check.** On 800 random simulated faults with noisy probes, the engine named the injected cause 96% of the time, and services dragged down by a dependency blamed the right one 99% of the time. These are simulated faults, not production incidents. Every answer lists the evidence for and against it.
+
+How it all works: [docs/ENGINE.md](docs/ENGINE.md).
+
+---
+
 ## Features
 
 - **HTTP Monitoring** — Ping any URL at configurable intervals (10s–3600s). Detects UP, DOWN, and DEGRADED states based on HTTP status codes and response times.
-- **Response Time Charts** — Interactive area charts powered by Recharts with 24h / 7d / 30d time range filtering.
-- **Uptime Percentage** — Per-monitor and aggregate uptime calculations with color-coded indicators.
+- **Cron job monitoring** — Your job calls a URL when it finishes. If it goes quiet, fails or starts taking longer than usual, you hear about it.
+- **Deploy tracking** — One `curl` in CI. If a service breaks soon after, the alert names the version and the one to go back to.
+- **Content checks** — Catch pages that answer 200 but show the wrong thing.
+- **Certificate warnings** — 14, 7, 3 and 1 days before expiry.
+- **War Room** — Fleet-wide timeline with playback, incident replay and point-in-time diagnosis.
+- **Root-cause diagnosis** — Ranks 12 kinds of cause (dependency, DNS, TLS, overload, bad deploy, one region, and more) with the evidence behind each.
+- **Error budgets** — Availability targets per monitor, with multi-window burn-rate alerts. Latency targets catch sites that are up but too slow.
+- **Postmortem drafts** — Impact, timeline and probable cause as Markdown, written from recorded data.
+- **Response Time Charts** — Median and 95th percentile over 24h / 7d / 30d / 90d.
+- **Uptime Percentage** — Measured in time, not rows. Periods with no checks count as unknown, never as uptime.
 - **Sparklines** — Inline mini-charts on the monitors list and dashboard overview for at-a-glance trends.
 - **Uptime Bar** — Visual slot-based uptime history bar on each monitor detail page (similar to UptimeRobot/GitHub style).
-- **Performance Stats** — Average, min, max, and P95 response time metrics per monitor.
+- **Performance Stats** — Median, p95 and p99 per monitor, response time per region, and time spent in DNS, TCP, TLS and the server.
 - **Automatic Incident Management** — Incidents are auto-created when a monitor goes DOWN and auto-resolved when it recovers. Timeline entries are added for every status change.
 - **Manual Incidents** — Create and manage incidents manually with status progression: Investigating → Identified → Monitoring → Resolved.
-- **Notifications** — Email (SMTP) and Webhook notifications on status changes (DOWN / RECOVERY). Per-user notification channels with enable/disable toggle.
+- **Notifications** — Email, Slack, Discord and webhooks, with the likely cause and affected services. Each channel retries on its own, and Settings shows what was delivered. Per-user notification channels with enable/disable toggle.
 - **Public Status Pages** — Create branded, publicly accessible status pages with a custom slug. Shows real-time service status and recent incidents. No authentication required for viewers.
 - **Authentication** — Credentials + Google OAuth via NextAuth.js v5 with JWT sessions. Registration with bcrypt password hashing. Dashboard routes are protected via middleware.
 - **Dark Mode** — Full light/dark theme support via `next-themes`.
@@ -107,9 +140,10 @@ When `DEMO_DAILY_CLEANUP_ENABLED=true`, the cron route also clears demo user dat
 **Data Flow:**
 
 ```
-Cron/Manual Trigger → pingUrl(url) → Record Check → Update Monitor Status
-  → DOWN? → Create Incident + Send DOWN Notification
-  → UP (was DOWN)? → Resolve Incident + Send RECOVERY Notification
+Cron / "Check now" / queue
+  → probe from 5 regions → quorum verdict
+  → ingest, in one transaction:  fold into bucket · advance timeline · open or resolve incident
+  → settle, after the whole batch:  diagnose → suppress if a dependency is to blame → notify
 ```
 
 ---
@@ -200,6 +234,16 @@ pnpm prisma db push
 # (Alternative) Run migrations
 pnpm prisma migrate deploy
 ```
+
+Any Postgres works: Neon URLs use the serverless driver, everything else uses `pg`. For a local database full of realistic history:
+
+```bash
+docker run -d -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=watchtower postgres:16
+export DATABASE_URL=postgresql://postgres@localhost:5432/watchtower
+pnpm prisma migrate deploy && pnpm seed:demo
+```
+
+**Upgrading from v1:** run the migration, then `pnpm backfill` to preview and `pnpm backfill --write` to rebuild past uptime from your existing check rows.
 
 ### Running Locally
 
@@ -296,6 +340,12 @@ watchtower/
 | **Account** / **Session** | NextAuth adapter tables for OAuth and sessions. |
 | **Monitor** | A URL to monitor. Has interval, region, status (`UP`, `DOWN`, `DEGRADED`, `PAUSED`). |
 | **Check** | Individual ping result: status, response time (ms), HTTP code. Indexed by `[monitorId, createdAt]`. |
+| **TelemetryBucket** | Latency sketch and counters per region for one slice of time. 15 min, folded into 1 h after 7 days and 1 day after 35. |
+| **StatusInterval** | One row per status change. Uptime is measured from these. |
+| **BurnAlert** | Raised while an error budget is being spent too fast. |
+| **Delivery** | Outbox: one row per alert per channel, retried until delivered. |
+| **Deploy** / **ApiKey** | Releases reported from CI, and the hashed keys that report them. |
+| **RateLimit** / **SystemState** | Shared by every server process. |
 | **Incident** | Service outage record. Statuses: `INVESTIGATING` → `IDENTIFIED` → `MONITORING` → `RESOLVED`. |
 | **IncidentUpdate** | Timeline entries for incidents (status changes with messages). |
 | **StatusPage** | Public status page with custom slug, title, description, and selected monitors. |
@@ -333,6 +383,8 @@ All API routes return JSON. Protected routes require an authenticated session (J
 | PATCH | `/api/monitors/:id` | Update monitor (name, url, interval, region, status) | Yes |
 | DELETE | `/api/monitors/:id` | Delete monitor (cascading) | Yes |
 | POST | `/api/monitors/:id/check` | Trigger an immediate check | Yes |
+| GET | `/api/monitors/:id/telemetry?range=24h\|7d\|30d\|90d` | Uptime, percentiles, regions, budget, diagnosis | Yes |
+| GET | `/api/fleet?range=24h\|3d\|7d` | Everything the War Room draws. Add `&since=<ms>` for a small top-up | Yes |
 
 ### Incidents API
 
@@ -343,6 +395,7 @@ All API routes return JSON. Protected routes require an authenticated session (J
 | GET | `/api/incidents/:id` | Get incident with timeline | Yes |
 | PATCH | `/api/incidents/:id` | Update status/summary/resolvedAt | Yes |
 | DELETE | `/api/incidents/:id` | Delete incident | Yes |
+| GET | `/api/incidents/:id/postmortem` | Postmortem draft as Markdown | Yes |
 
 ### Status Pages API
 
@@ -364,53 +417,48 @@ All API routes return JSON. Protected routes require an authenticated session (J
 | PATCH | `/api/notification-channels/:id` | Update channel | Yes |
 | DELETE | `/api/notification-channels/:id` | Delete channel | Yes |
 
+### Jobs and deploys
+
+| Method | Endpoint | Description | Auth |
+|---|---|---|---|
+| GET, POST | `/api/ping/:token` | A job finished. `?s=start` begins timing, `?s=fail` or `?code=1` reports failure | Token in URL |
+| POST | `/api/deploys` | `{ "monitor": "Orders API", "version": "v2.14.0" }` | `Bearer` API key |
+| GET | `/api/health` | Is the process up? | No |
+| GET | `/api/health?deep=1` | Are checks and alerts moving? 503 if not | No |
+
 ### Cron API
 
 | Method | Endpoint | Description | Auth |
 |---|---|---|---|
 | GET | `/api/cron?secret=<CRON_SECRET>` | Check all due monitors | Secret |
 
-Returns:
+Works through everything that is due, for up to `CRON_TIME_BUDGET_MS` (25 s by default). Calls can overlap: each monitor is claimed by exactly one of them. If the reply says `"more": true`, one caller cannot keep up, so add a second cron job with the same URL.
+
 ```json
-{
-  "total": 5,
-  "checked": 3,
-  "results": [
-    { "monitorId": "...", "name": "My API", "outcome": { "check": {...}, "newStatus": "UP" } }
-  ]
-}
+{ "mode": "sync", "checked": 42, "down": 1, "failed": 0, "more": false, "delivered": 1 }
 ```
 
 ---
 
 ## Monitoring Engine
 
-The monitoring engine lives in `lib/monitor-checker.ts` and provides three core functions:
+| File | Job |
+|---|---|
+| `lib/monitor-checker.ts` | Probes a URL from every region and takes the quorum verdict |
+| `lib/ingest.ts` | Turns a result into stored state, in one transaction |
+| `lib/incidents.ts` | Diagnoses new incidents, decides who hears about them, evaluates budgets |
+| `lib/schedule.ts` | Claims due monitors, safely, from any number of processes |
+| `lib/globalping.ts` | Tracks probe credits, and backs off when the network is down |
+| `lib/deliveries.ts` | The alert outbox: queue, send, retry |
+| `lib/heartbeat.ts` | Cron jobs that report in |
+| `lib/telemetry.ts` | Loads history for the engine and compacts old buckets |
+| `lib/engine/` | The maths. Pure functions with no database, network or clock, so `/demo` runs them in the browser |
 
-### `pingUrl(url: string): CheckResult`
+Verdicts: 2xx and 3xx are `UP`, or `DEGRADED` if slower than 5 s. 4xx is `DEGRADED`. 5xx, timeouts, DNS, TLS and connection failures are `DOWN`. A site is only `DOWN` when 60% of regions agree. An incident opens after two failed checks in a row and is dated from the first.
 
-- Sends a `GET` request to the URL with a **10-second timeout**
-- Returns `{ status, responseTime, code }`
-- Status logic:
-  - HTTP 200–399 and response < 5000ms → `UP`
-  - HTTP 200–399 and response > 5000ms → `DEGRADED`
-  - HTTP 400+ → `DOWN`
-  - Any error (timeout, network failure) → `DOWN` (code: `null`)
+If Globalping is unavailable, the check runs from one place and is recorded as `Local`, not as five regions.
 
-### `checkMonitor(monitorId: string)`
-
-1. Pings the monitor's URL
-2. Records a `Check` entry in the database
-3. Updates the `Monitor` status and `lastCheckAt`
-4. **If DOWN:** Creates an `Incident` (if none open) with an initial timeline entry. Sends DOWN notification on status change.
-5. **If UP (was DOWN):** Auto-resolves all open incidents with RESOLVED timeline entry. Sends RECOVERY notification.
-
-### `checkAllDueMonitors()`
-
-1. Fetches all non-PAUSED monitors
-2. Filters to those where elapsed time since last check exceeds their interval
-3. Runs `checkMonitor()` in parallel for all due monitors
-4. Returns a summary of results
+See [docs/ENGINE.md](docs/ENGINE.md) for the design.
 
 ---
 
@@ -430,9 +478,15 @@ Watchtower supports two notification channel types:
 - Payload:
   ```json
   {
-    "event": "DOWN" | "RECOVERY",
+    "event": "DOWN" | "RECOVERY" | "BURN",
     "monitor": { "name": "...", "url": "..." },
-    "details": { "httpCode": 200, "responseTime": 150 },
+    "details": { "httpCode": 503, "responseTime": 150 },
+    "diagnosis": {
+      "cause": "The server is overloaded",
+      "evidence": ["Responses had already slowed 2.7x (125 ms to 334 ms) before it failed"],
+      "nextSteps": ["Check CPU, memory and connection pool usage."],
+      "affected": ["Orders API", "Storefront"]
+    },
     "timestamp": "2026-03-07T..."
   }
   ```
@@ -504,6 +558,10 @@ Configured in Dashboard → Settings → Status Pages. Select which monitors to 
 3. Set all [environment variables](#environment-variables) in Vercel project settings
 4. Deploy — Vercel auto-detects Next.js
 
+### Running the checks
+
+On your own machine, a VPS or Render, there is nothing to set up: Watchtower runs its own checks while the server is on. On Vercel, set up the cron job below.
+
 ### Cron Configuration (cron-job.org)
 
 Use [cron-job.org](https://cron-job.org/) as the scheduler for `GET /api/cron`.
@@ -560,6 +618,13 @@ Detailed contract and deployment notes are in `cloudflare/probe-worker/README.md
 | Migrate | `pnpm prisma migrate deploy` | Run database migrations |
 | DB Push | `pnpm prisma db push` | Push schema without migration |
 | Studio | `pnpm prisma studio` | Open Prisma Studio GUI |
+| Test | `pnpm test` | Engine tests, no database needed |
+| Test DB | `pnpm test:db` | Integration and failure tests against a local Postgres |
+| Chaos | `pnpm chaos` | Kill checkers mid-outage and count lost alerts (local Postgres) |
+| Load test | `pnpm loadtest` | Scheduling cost from 1,000 to 100,000 monitors (local Postgres) |
+| Bench | `pnpm bench` | Diagnosis accuracy and storage comparison |
+| Seed | `pnpm seed:demo` | Fill a local database with the demo fleet |
+| Backfill | `pnpm backfill` | Rebuild uptime history from v1 check rows |
 
 ---
 

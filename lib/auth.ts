@@ -5,6 +5,7 @@ import { prisma } from "@/lib/prisma";
 import bcrypt from "bcryptjs";
 import { authConfig } from "@/lib/auth.config";
 import Google from "next-auth/providers/google";
+import { consume } from "@/lib/rate-limit";
 
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
@@ -24,6 +25,10 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
       },
       async authorize(credentials) {
         if (!credentials?.email || !credentials?.password) return null;
+
+        // Per account, so guessing one password from many addresses is limited too
+        const attempts = await consume(`login-${String(credentials.email).toLowerCase()}`, 10, 15 * 60_000);
+        if (!attempts.success) return null;
 
         const user = await prisma.user.findUnique({
           where: { email: credentials.email as string },

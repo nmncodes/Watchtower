@@ -36,32 +36,10 @@ export async function detectCycle(
   return false;
 }
 
-export async function findRootCause(monitorId: string): Promise<string> {
-  // Start with the current monitor
-  let currentId = monitorId;
-  const visited = new Set<string>();
-
-  while (true) {
-    visited.add(currentId);
-
-    const monitor = await prisma.monitor.findUnique({
-      where: { id: currentId },
-      include: { dependencies: true },
-    });
-
-    if (!monitor) break;
-
-    // Find the first dependency that is also DOWN
-    const failingDependency = monitor.dependencies.find(
-      (dep) => dep.status === "DOWN" || dep.status === "DEGRADED"
-    );
-
-    if (failingDependency && !visited.has(failingDependency.id)) {
-      currentId = failingDependency.id;
-    } else {
-      break;
-    }
-  }
-
-  return currentId;
+/** Dependencies can only point at the caller's own monitors. */
+export async function ownsAllMonitors(userId: string, ids: string[]): Promise<boolean> {
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return true;
+  const owned = await prisma.monitor.count({ where: { userId, id: { in: unique } } });
+  return owned === unique.length;
 }

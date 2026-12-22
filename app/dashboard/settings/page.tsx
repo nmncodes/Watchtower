@@ -2,7 +2,7 @@
 
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Mail, Lock, Trash2, Globe, Plus, Pencil, ExternalLink, Loader2, Bell, Webhook, Send } from 'lucide-react';
+import { Mail, Trash2, Globe, Plus, Pencil, ExternalLink, Loader2, Bell, Webhook, Send, MessageSquare } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { useState, useEffect, useCallback } from 'react';
@@ -10,6 +10,9 @@ import { useSession } from 'next-auth/react';
 import { StatusPageDialog } from '@/components/status-page-dialog';
 import { NotificationChannelDialog } from '@/components/notification-channel-dialog';
 import { DeleteConfirmDialog } from '@/components/delete-confirm-dialog';
+import { ChangePassword, DeleteAccount } from '@/components/settings/account';
+import { ApiKeys } from '@/components/settings/api-keys';
+import { DeliveryLog } from '@/components/settings/delivery-log';
 import { toast } from 'sonner';
 import Link from 'next/link';
 
@@ -31,7 +34,7 @@ interface StatusPageItem {
 interface NotificationChannel {
   id: string;
   name: string;
-  type: 'EMAIL' | 'WEBHOOK';
+  type: 'EMAIL' | 'WEBHOOK' | 'SLACK' | 'DISCORD';
   target: string;
   enabled: boolean;
   createdAt: string;
@@ -56,6 +59,7 @@ export default function SettingsPage() {
   const [deleteNotifTarget, setDeleteNotifTarget] = useState<NotificationChannel | null>(null);
   const [deletingNotif, setDeletingNotif] = useState(false);
   const [testingChannelId, setTestingChannelId] = useState<string | null>(null);
+  const [sentCount, setSentCount] = useState(0);
 
   const fetchData = useCallback(async () => {
     try {
@@ -148,10 +152,11 @@ export default function SettingsPage() {
         const data = await res.json();
         throw new Error(data.error || 'Failed to send test');
       }
-      toast.success('Test notification sent! Check your inbox.');
+      toast.success(`Test sent to ${channel.name}`);
     } catch (err: any) {
       toast.error(err.message);
     } finally {
+      setSentCount((n) => n + 1);
       setTestingChannelId(null);
     }
   };
@@ -275,13 +280,15 @@ export default function SettingsPage() {
                     <div className="flex items-center gap-2">
                       {ch.type === 'EMAIL' ? (
                         <Mail className="w-4 h-4 text-muted-foreground" />
-                      ) : (
+                      ) : ch.type === 'WEBHOOK' ? (
                         <Webhook className="w-4 h-4 text-muted-foreground" />
+                      ) : (
+                        <MessageSquare className="w-4 h-4 text-muted-foreground" />
                       )}
                       <p className="font-medium truncate">{ch.name}</p>
                     </div>
                     <p className="text-xs text-muted-foreground truncate ml-6">
-                      {ch.target}
+                      {ch.type === 'SLACK' ? 'Slack' : ch.type === 'DISCORD' ? 'Discord' : ch.target}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 ml-2">
@@ -328,33 +335,10 @@ export default function SettingsPage() {
         </Card>
 
 
-        <Card className="p-6">
-          <h2 className="font-semibold text-lg mb-4 flex items-center gap-2">
-            <Lock className="w-5 h-5" />
-            Security
-          </h2>
-          <div className="space-y-4">
-            <Button variant="outline" className="w-full">
-              Change Password
-            </Button>
-          </div>
-        </Card>
-
-
-        <Card className="p-6 border-destructive">
-          <h2 className="font-semibold text-lg mb-4 text-destructive flex items-center gap-2" >
-            <Trash2 className="w-5 h-5" />
-            Danger Zone
-          </h2>
-          <div className="space-y-4">
-            <p className="text-sm text-muted-foreground">
-              These actions are irreversible. Please be careful.
-            </p>
-            <Button variant="destructive" className="w-full"  title='Delete'>
-              Delete Account
-            </Button>
-          </div>
-        </Card>
+        <DeliveryLog refresh={sentCount} />
+        <ApiKeys />
+        <ChangePassword />
+        <DeleteAccount email={session?.user?.email ?? ''} />
       </div>
 
 

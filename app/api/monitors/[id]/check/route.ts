@@ -7,7 +7,6 @@ import {
   QUEUE_ENABLED,
   getMonitorChecksQueue,
 } from "@/lib/queue";
-import type { CheckRequestJob } from "@/lib/queue";
 
 export async function POST(
   _req: Request,
@@ -35,27 +34,30 @@ export async function POST(
 
     const monitor = await prisma.monitor.findFirst({
       where: { id, userId: actor.userId },
-      include: { dependencies: { select: { id: true } } },
     });
 
     if (!monitor) {
       return NextResponse.json({ error: "Monitor not found" }, { status: 404 });
     }
 
+    if (monitor.kind === "HEARTBEAT") {
+      return NextResponse.json({ error: "A cron job reports in by itself. There is nothing to check." }, { status: 400 });
+    }
+
     // ── Queue path: enqueue and return 202 ──
     if (QUEUE_ENABLED) {
-      const payload: CheckRequestJob = {
-        monitorId: monitor.id,
-        url: monitor.url,
-        region: monitor.region,
-        name: monitor.name,
-        userId: monitor.userId,
-        interval: monitor.interval,
-        dependencyIds: monitor.dependencies.map((d) => d.id),
-      };
 
       const queue = getMonitorChecksQueue();
-      await queue.add('manual-check', payload, {
+      await queue.add('manual-check', {
+        monitorId: monitor.id,
+        kind: monitor.kind,
+        url: monitor.url,
+        region: monitor.region,
+        interval: monitor.interval,
+        suspect: true,
+        expectBody: monitor.expectBody,
+        acceptStatus: monitor.acceptStatus,
+      }, {
         removeOnComplete: true,
         removeOnFail: true,
       });

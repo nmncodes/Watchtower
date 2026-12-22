@@ -4,7 +4,7 @@ import { authConfig } from "@/lib/auth.config";
 
 const { auth } = NextAuth(authConfig);
 
-const PUBLIC_API_PATHS = ["/api/auth", "/api/cron", "/api/health"];
+const PUBLIC_API_PATHS = ["/api/auth", "/api/cron", "/api/health", "/api/status-pages/public/", "/api/ping/", "/api/deploys"];
 
 // Route matcher guard for public endpoints and authenticated dashboard routes
 export default auth(async function middleware(req: NextRequest) {

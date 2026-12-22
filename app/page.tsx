@@ -12,7 +12,7 @@ import {
   AccordionItem,
   AccordionTrigger,
 } from '@/components/ui/accordion';
-import { ArrowRight, Check, Moon, Sun, Activity, Bell, BarChart3, Clock, TrendingUp, Users } from 'lucide-react';
+import { ArrowRight, Moon, Sun, Activity, Bell, TrendingUp } from 'lucide-react';
 
 export default function Home() {
   const { resolvedTheme, setTheme } = useTheme();
@@ -20,22 +20,21 @@ export default function Home() {
   const [mounted, setMounted] = useState(false);
 
   useEffect(() => {
-    // by claude
     setMounted(true);
   }, []);
 
   const isDark = mounted && resolvedTheme === 'dark';
 
   const features = [
-    { title: 'Real-time Monitoring', description: 'Check your endpoints every minute and get instant alerts when issues occur.', icon: Activity },
-    { title: 'Incident Management', description: 'Track, manage, and communicate incidents with your team and customers in one place.', icon: Bell },
-    { title: 'Uptime Visualization', description: 'See 90-day uptime trends with beautiful charts and detailed analytics.', icon: TrendingUp },
+    { title: 'Checks from five continents', description: 'Every site is tested from the USA, Europe, India, Australia and Africa, so one bad route never looks like an outage.', icon: Activity },
+    { title: 'One alert, with the cause', description: 'When a database takes three services down, you get one message that names the database and what to do next.', icon: Bell },
+    { title: 'Replay any outage', description: 'Scrub back through time to watch what slowed down first, what broke, and what it took with it.', icon: TrendingUp },
 
   ];
 
   const FAQs = [
     {question : "How quickly can I get started?" , answer:"Add an endpoint, choose an alert channel, and Watchtower starts monitoring immediately"  } ,
-    { question: "What happens when my monitor goes down?" , answer: "When a monitor goes down, Watchtower automatically creates an incident and sends notifications to all your configured channels(email, SMS) with details about the downtime. "} , 
+    { question: "What happens when my monitor goes down?" , answer: "When a monitor goes down, Watchtower automatically creates an incident and works out the likely cause and notifies every channel you have set up. If the real problem is something it depends on, you hear about that instead."} , 
     {question : "Which alert channels are supported?" , answer: "Watchtower supports email and webhooks notifications."  } ,
   ]
 
@@ -114,9 +113,9 @@ export default function Home() {
                 Start Monitoring <ArrowRight className="w-4 h-4" />
               </Button>
             </Link>
-            <Link href="#features">
+            <Link href="/demo">
               <Button size="lg" variant={'link'} className="h-12 px-6">
-                Features 
+                Replay an outage
               </Button>
             </Link>
           </div>

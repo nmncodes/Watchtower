@@ -1,22 +1,14 @@
 'use client';
-// by claude
 
 import { useState, useEffect, useMemo } from 'react';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Activity, CheckCircle2, AlertCircle, TrendingUp, ArrowRight, Plus, Bell, Share2, Loader2, Clock, Percent } from 'lucide-react';
+import { Activity, CheckCircle2, AlertCircle, ArrowRight, Plus, Bell, Share2, Loader2, Clock, Percent, Radar } from 'lucide-react';
 import Link from 'next/link';
-import {
-  LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
-  AreaChart, Area,
-} from 'recharts';
 import { formatDistanceToNow } from 'date-fns';
-
-interface CheckData {
-  status: string;
-  responseTime: number;
-  createdAt: string;
-}
+import { MiniSparkline } from '@/components/mini-sparkline';
+import { formatMs, formatUptime } from '@/lib/engine/format';
+import type { MonitorStats } from '@/lib/monitor-stats';
 
 interface Monitor {
   id: string;
@@ -24,7 +16,7 @@ interface Monitor {
   url: string;
   status: string;
   lastCheckAt: string | null;
-  checks: CheckData[];
+  stats?: MonitorStats;
 }
 
 interface Incident {
@@ -33,36 +25,6 @@ interface Incident {
   summary: string | null;
   startedAt: string;
   monitor: { id: string; name: string };
-}
-
-function MiniSparkline({ data }: { data: number[] }) {
-  if (data.length === 0) return <span className="text-xs text-muted-foreground">—</span>;
-  const chartData = data.map((v, i) => ({ i, v }));
-  return (
-    <ResponsiveContainer width={80} height={28}>
-      <AreaChart data={chartData} margin={{ top: 2, right: 0, left: 0, bottom: 2 }}>
-        <defs>
-          <linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.3} />
-            <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
-          </linearGradient>
-        </defs>
-        <Area type="monotone" dataKey="v" stroke="var(--primary)" strokeWidth={1.5} fill="url(#sparkGrad)" dot={false} isAnimationActive={false} />
-      </AreaChart>
-    </ResponsiveContainer>
-  );
-}
-
-function computeUptime(checks?: CheckData[]): number {
-  if (!Array.isArray(checks) || checks.length === 0) return 100;
-  const upCount = checks.filter((c) => c.status === 'UP').length;
-  return Math.round((upCount / checks.length) * 10000) / 100;
-}
-
-function computeAvgResponseTime(checks?: CheckData[]): number {
-  if (!Array.isArray(checks) || checks.length === 0) return 0;
-  const sum = checks.reduce((acc, c) => acc + c.responseTime, 0);
-  return Math.round(sum / checks.length);
 }
 
 export default function Dashboard() {
@@ -86,29 +48,12 @@ export default function Dashboard() {
   const upCount = monitors.filter((m) => m.status === 'UP').length;
   const recentIncidents = incidents.filter((i) => i.status !== 'RESOLVED').slice(0, 5);
 
-  // Aggregate uptime across all monitors
-  const allChecks = useMemo(() => monitors.flatMap((m) => m.checks), [monitors]);
-  const overallUptime = computeUptime(allChecks);
-  const avgResponseTime = computeAvgResponseTime(allChecks);
-
-  // Build aggregate chart: group checks by 5-minute buckets across all monitors
-  const aggregateChartData = useMemo(() => {
-    const checks = monitors.flatMap((m) => m.checks);
-    if (checks.length === 0) return [];
-    const buckets = new Map<number, { sum: number; count: number }>();
-    const BUCKET_MS = 5 * 60 * 1000; // 5-minute buckets
-    for (const c of checks) {
-      const ts = Math.floor(new Date(c.createdAt).getTime() / BUCKET_MS) * BUCKET_MS;
-      const b = buckets.get(ts);
-      if (b) { b.sum += c.responseTime; b.count++; }
-      else { buckets.set(ts, { sum: c.responseTime, count: 1 }); }
-    }
-    return Array.from(buckets.entries())
-      .sort(([a], [b]) => a - b)
-      .map(([ts, { sum, count }]) => ({
-        time: new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        avg: Math.round(sum / count),
-      }));
+  const overall = useMemo(() => {
+    const mean = (values: (number | null | undefined)[]) => {
+      const known = values.filter((v): v is number => typeof v === 'number');
+      return known.length ? known.reduce((sum, v) => sum + v, 0) / known.length : null;
+    };
+    return { uptime: mean(monitors.map((m) => m.stats?.uptime30d)), typical: mean(monitors.map((m) => m.stats?.p50)) };
   }, [monitors]);
 
   if (loading) {
@@ -153,10 +98,8 @@ export default function Dashboard() {
         <Card className="p-6">
           <div className="flex items-start justify-between">
             <div>
-              <p className="text-sm text-muted-foreground mb-1">Uptime</p>
-              <p className={`text-3xl font-bold ${overallUptime >= 99 ? 'text-green-600' : overallUptime >= 95 ? 'text-yellow-600' : 'text-red-600'}`}>
-                {overallUptime}%
-              </p>
+              <p className="text-sm text-muted-foreground mb-1">Uptime, 30 days</p>
+              <p className="text-3xl font-bold tabular-nums">{formatUptime(overall.uptime)}</p>
             </div>
             <Percent className="w-8 h-8 text-green-600 opacity-20" />
           </div>
@@ -165,8 +108,8 @@ export default function Dashboard() {
         <Card className="p-6">
           <div className="flex items-start justify-between">
             <div>
-              <p className="text-sm text-muted-foreground mb-1">Avg Response</p>
-              <p className="text-3xl font-bold">{avgResponseTime}<span className="text-base font-normal text-muted-foreground">ms</span></p>
+              <p className="text-sm text-muted-foreground mb-1">Typical response</p>
+              <p className="text-3xl font-bold tabular-nums">{formatMs(overall.typical)}</p>
             </div>
             <Clock className="w-8 h-8 text-blue-600 opacity-20" />
           </div>
@@ -187,42 +130,19 @@ export default function Dashboard() {
 
         <div className="lg:col-span-2 space-y-6">
 
-          <Card className="p-6">
-            <h2 className="font-semibold mb-4 flex items-center gap-2">
-              <TrendingUp className="w-5 h-5" />
-              Response Time (All Monitors)
-            </h2>
-            {aggregateChartData.length > 1 ? (
-              <ResponsiveContainer width="100%" height={280}>
-                <AreaChart data={aggregateChartData}>
-                  <defs>
-                    <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="var(--primary)" stopOpacity={0.2} />
-                      <stop offset="100%" stopColor="var(--primary)" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
-                  <XAxis dataKey="time" stroke="var(--muted-foreground)" fontSize={12} />
-                  <YAxis stroke="var(--muted-foreground)" fontSize={12} tickFormatter={(v) => `${v}ms`} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      borderRadius: '0.5rem',
-                      fontSize: '0.875rem',
-                    }}
-                    labelStyle={{ color: 'var(--foreground)' }}
-                    formatter={(value: number) => [`${value}ms`, 'Avg Response']}
-                  />
-                  <Area type="monotone" dataKey="avg" stroke="var(--primary)" strokeWidth={2} fill="url(#areaGrad)" dot={false} />
-                </AreaChart>
-              </ResponsiveContainer>
-            ) : (
-              <p className="text-sm text-muted-foreground text-center py-12">
-                Run some checks to see response time trends
-              </p>
-            )}
-          </Card>
+          <Link href="/dashboard/war-room" className="block">
+            <Card className="p-6 transition hover:bg-muted/40">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-semibold flex items-center gap-2"><Radar className="w-5 h-5" /> War Room</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Every service on one timeline. Scrub back through an outage to see what broke first, and why.
+                  </p>
+                </div>
+                <ArrowRight className="w-4 h-4 shrink-0" />
+              </div>
+            </Card>
+          </Link>
 
 
           <Card className="p-6">
@@ -239,12 +159,6 @@ export default function Dashboard() {
             ) : (
               <div className="space-y-2">
                 {monitors.map((monitor) => {
-                  const uptime = computeUptime(monitor.checks);
-                  const avgRt = computeAvgResponseTime(monitor.checks);
-                  const sparkData = monitor.checks
-                    .slice()
-                    .reverse()
-                    .map((c) => c.responseTime);
                   return (
                     <Link key={monitor.id} href={`/dashboard/monitors/${monitor.id}`}>
                       <div className="flex items-center justify-between p-4 bg-muted/50 rounded-lg hover:bg-muted transition gap-4">
@@ -252,16 +166,14 @@ export default function Dashboard() {
                           <div className={`w-3 h-3 rounded-full shrink-0 ${monitor.status === 'UP' ? 'bg-green-600' : monitor.status === 'DOWN' ? 'bg-red-600' : monitor.status === 'DEGRADED' ? 'bg-yellow-600' : 'bg-gray-400'}`} />
                           <div className="min-w-0">
                             <p className="font-medium truncate">{monitor.name}</p>
-                            <p className="text-xs text-muted-foreground truncate">{monitor.url}</p>
+                            <p className="text-xs text-muted-foreground truncate">{monitor.url || 'Cron job'}</p>
                           </div>
                         </div>
                         <div className="flex items-center gap-4 shrink-0">
-                          <MiniSparkline data={sparkData} />
+                          <MiniSparkline data={monitor.stats?.spark ?? []} />
                           <div className="text-right">
-                            <p className={`text-sm font-semibold ${uptime >= 99 ? 'text-green-600' : uptime >= 95 ? 'text-yellow-600' : 'text-red-600'}`}>
-                              {uptime}%
-                            </p>
-                            <p className="text-xs text-muted-foreground">{avgRt}ms</p>
+                            <p className="text-sm font-semibold tabular-nums">{formatUptime(monitor.stats?.uptime30d ?? null)}</p>
+                            <p className="text-xs text-muted-foreground tabular-nums">{formatMs(monitor.stats?.p50 ?? null)}</p>
                           </div>
                         </div>
                       </div>

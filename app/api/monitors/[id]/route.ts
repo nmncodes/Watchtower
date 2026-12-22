@@ -2,6 +2,9 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { updateMonitorSchema } from "@/lib/validations";
 import { getCurrentMonitorActor } from "@/lib/session";
+import { detectCycle, ownsAllMonitors } from "@/lib/graph-utils";
+import { deadlineAfter } from "@/lib/heartbeat";
+import type { Prisma } from "@/lib/generated/prisma/client";
 
 // GET /api/monitors/:id
 export async function GET( req: Request, { params }: { params: Promise<{ id: string }> }) {
@@ -50,6 +53,7 @@ export async function GET( req: Request, { params }: { params: Promise<{ id: str
           },
         },
         incidents: { orderBy: { startedAt: "desc" }, take: 10, include: { timeline: true } },
+        dependencies: { select: { id: true, name: true, status: true } },
       },
     });
 
@@ -63,8 +67,6 @@ export async function GET( req: Request, { params }: { params: Promise<{ id: str
     return NextResponse.json({ error: "Failed to fetch monitor" }, { status: 500 });
   }
 }
-
-import { detectCycle } from "@/lib/graph-utils";
 
 // PATCH /api/monitors/:id
 export async function PATCH(
@@ -91,7 +93,7 @@ export async function PATCH(
 
     const existing = await prisma.monitor.findFirst({
       where: { id, userId: actor.userId },
-      select: { id: true },
+      select: { id: true, kind: true, status: true, interval: true, graceSeconds: true, lastCheckAt: true },
     });
 
     if (!existing) {
@@ -99,8 +101,30 @@ export async function PATCH(
     }
 
     const { dependencyIds, ...updateData } = parsed.data;
+    if (existing.kind === "HTTP" && updateData.interval && updateData.interval > 3600) {
+      return NextResponse.json({ error: "Websites are checked at least once an hour" }, { status: 400 });
+    }
+
+    // Pausing takes it off the schedule. Resuming, or a new rhythm, puts it back.
+    const schedule: Prisma.MonitorUpdateInput = {};
+    const now = new Date();
+    if (updateData.status === "PAUSED") {
+      schedule.nextCheckAt = null;
+    } else {
+      const resuming = existing.status === "PAUSED" && updateData.status !== undefined;
+      const retimed = updateData.interval !== undefined || updateData.graceSeconds !== undefined;
+      const running = existing.status !== "PAUSED" || resuming;
+      if (running && (resuming || retimed || updateData.url)) {
+        const timing = { interval: updateData.interval ?? existing.interval, graceSeconds: updateData.graceSeconds ?? existing.graceSeconds };
+        schedule.nextCheckAt =
+          existing.kind === "HTTP" ? now : deadlineAfter(resuming ? now : (existing.lastCheckAt ?? now), timing);
+      }
+    }
 
     if (dependencyIds) {
+      if (!(await ownsAllMonitors(actor.userId, dependencyIds))) {
+        return NextResponse.json({ error: "Unknown dependency" }, { status: 400 });
+      }
       const hasCycle = await detectCycle(id, dependencyIds);
       if (hasCycle) {
         return NextResponse.json({ error: "Circular dependency detected" }, { status: 400 });
@@ -111,6 +135,7 @@ export async function PATCH(
       where: { id }, 
       data: {
         ...updateData,
+        ...schedule,
         ...(dependencyIds && {
           dependencies: {
             set: dependencyIds.map((depId) => ({ id: depId }))

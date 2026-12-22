@@ -10,13 +10,10 @@ import { toast } from 'sonner';
 import { CreateMonitorDialog } from '@/components/create-monitor-dialog';
 import { EditMonitorDialog } from '@/components/edit-monitor-dialog';
 import { DeleteConfirmDialog } from '@/components/delete-confirm-dialog';
-import { ResponsiveContainer, AreaChart, Area } from 'recharts';
-
-interface CheckData {
-  status: string;
-  responseTime: number;
-  createdAt: string;
-}
+import { describeInterval } from '@/components/heartbeat-setup';
+import { MiniSparkline } from '@/components/mini-sparkline';
+import { formatMs, formatUptime } from '@/lib/engine/format';
+import type { MonitorStats } from '@/lib/monitor-stats';
 
 interface Monitor {
   id: string;
@@ -27,37 +24,14 @@ interface Monitor {
   region: string;
   lastCheckAt: string | null;
   createdAt: string;
-  checks: CheckData[];
-}
-
-function MiniSparkline({ data, color = 'var(--primary)' }: { data: number[]; color?: string }) {
-  if (data.length < 2) return <span className="text-xs text-muted-foreground">No data</span>;
-  const chartData = data.map((v, i) => ({ i, v }));
-  const gradientId = `spark-${Math.random().toString(36).slice(2, 8)}`;
-  return (
-    <ResponsiveContainer width={120} height={36}>
-      <AreaChart data={chartData} margin={{ top: 2, right: 0, left: 0, bottom: 2 }}>
-        <defs>
-          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity={0.3} />
-            <stop offset="100%" stopColor={color} stopOpacity={0} />
-          </linearGradient>
-        </defs>
-        <Area type="monotone" dataKey="v" stroke={color} strokeWidth={1.5} fill={`url(#${gradientId})`} dot={false} isAnimationActive={false} />
-      </AreaChart>
-    </ResponsiveContainer>
-  );
-}
-
-function computeUptime(checks?: CheckData[]): number {
-  if (!Array.isArray(checks) || checks.length === 0) return 100;
-  const upCount = checks.filter((c) => c.status === 'UP').length;
-  return Math.round((upCount / checks.length) * 10000) / 100;
-}
-
-function computeAvg(checks?: CheckData[]): number {
-  if (!Array.isArray(checks) || checks.length === 0) return 0;
-  return Math.round(checks.reduce((a, c) => a + c.responseTime, 0) / checks.length);
+  sloTarget: number;
+  latencyObjectiveMs: number | null;
+  dependencies?: { id: string }[];
+  kind: 'HTTP' | 'HEARTBEAT';
+  graceSeconds: number;
+  expectBody: string | null;
+  acceptStatus: number | null;
+  stats?: MonitorStats;
 }
 
 export default function MonitorsPage() {
@@ -81,7 +55,7 @@ export default function MonitorsPage() {
 
   useEffect(() => {
     fetchMonitors();
-    const interval = setInterval(fetchMonitors, 15_000);
+    const interval = setInterval(() => { if (!document.hidden) fetchMonitors(); }, 60_000);
     return () => clearInterval(interval);
   }, []);
 
@@ -143,15 +117,8 @@ export default function MonitorsPage() {
       ) : (
         <div className="space-y-4">
           {monitors.map((monitor) => {
-            const checks = Array.isArray(monitor.checks) ? monitor.checks : [];
             const label = statusLabel(monitor.status);
-            const uptime = computeUptime(checks);
-            const avgRt = computeAvg(checks);
-            const sparkData = checks
-              .slice()
-              .reverse()
-              .map((c) => c.responseTime);
-            const sparkColor = label === 'up' ? 'hsl(142, 71%, 45%)' : label === 'down' ? 'hsl(0, 72%, 51%)' : label === 'degraded' ? 'hsl(48, 96%, 53%)' : 'hsl(0, 0%, 60%)';
+            const stats = monitor.stats;
             return (
               <Card key={monitor.id} className="p-6 hover:shadow-md transition">
                 <div className="flex flex-col md:flex-row md:items-center gap-4">
@@ -164,13 +131,13 @@ export default function MonitorsPage() {
                     />
                     <div className="min-w-0">
                       <h3 className="font-semibold text-lg truncate">{monitor.name}</h3>
-                      <p className="text-sm text-muted-foreground break-all line-clamp-1">{monitor.url}</p>
+                      <p className="text-sm text-muted-foreground break-all line-clamp-1">{monitor.kind === 'HEARTBEAT' ? `Cron job, ${describeInterval(monitor.interval).toLowerCase()}` : monitor.url}</p>
                     </div>
                   </div>
 
 
                   <div className="flex-1 flex items-center justify-center">
-                    <MiniSparkline data={sparkData} color={sparkColor} />
+                    <MiniSparkline data={stats?.spark ?? []} width={120} height={36} />
                   </div>
 
 
@@ -180,16 +147,18 @@ export default function MonitorsPage() {
                       <p className="text-sm font-bold capitalize">{label}</p>
                     </div>
                     <div>
-                      <p className="text-xs text-muted-foreground mb-0.5">Uptime</p>
-                      <p className={`text-sm font-bold ${uptime >= 99 ? 'text-green-600' : uptime >= 95 ? 'text-yellow-600' : 'text-red-600'}`}>{uptime}%</p>
+                      <p className="text-xs text-muted-foreground mb-0.5">Uptime, 30 d</p>
+                      <p className="text-sm font-bold tabular-nums">{formatUptime(stats?.uptime30d ?? null)}</p>
                     </div>
                     <div>
-                      <p className="text-xs text-muted-foreground mb-0.5">Avg</p>
-                      <p className="text-sm font-bold">{avgRt}<span className="font-normal text-muted-foreground">ms</span></p>
+                      <p className="text-xs text-muted-foreground mb-0.5">{monitor.kind === 'HEARTBEAT' ? 'Takes' : 'Typical'}</p>
+                      <p className="text-sm font-bold tabular-nums">{formatMs(stats?.p50 ?? null)}</p>
                     </div>
                     <div>
-                      <p className="text-xs text-muted-foreground mb-0.5">Interval</p>
-                      <p className="text-sm font-bold">{monitor.interval}s</p>
+                      <p className="text-xs text-muted-foreground mb-0.5">Budget left</p>
+                      <p className="text-sm font-bold tabular-nums" style={stats?.budgetRemaining != null && stats.budgetRemaining < 0 ? { color: 'var(--signal-down)' } : undefined}>
+                        {stats?.budgetRemaining == null ? 'No data' : stats.budgetRemaining < 0 ? 'Overspent' : `${Math.round(stats.budgetRemaining * 100)}%`}
+                      </p>
                     </div>
                   </div>
 
@@ -219,7 +188,7 @@ export default function MonitorsPage() {
                 </div>
 
                 <div className="mt-3 text-xs text-muted-foreground">
-                  Last checked: {monitor.lastCheckAt ? formatDistanceToNow(new Date(monitor.lastCheckAt), { addSuffix: true }) : 'Never'}
+                  {monitor.kind === 'HEARTBEAT' ? 'Last heard from' : 'Last checked'}: {monitor.lastCheckAt ? formatDistanceToNow(new Date(monitor.lastCheckAt), { addSuffix: true }) : 'Never'}
                 </div>
               </Card>
             );
@@ -231,10 +200,14 @@ export default function MonitorsPage() {
       {editMonitor && (
         <EditMonitorDialog
           monitor={editMonitor}
+          others={monitors.filter((m) => m.id !== editMonitor.id)}
           open={!!editMonitor}
           onOpenChange={(open) => { if (!open) setEditMonitor(null); }}
           onUpdated={(updated) =>
-            setMonitors((prev) => prev.map((m) => (m.id === updated.id ? { ...m, ...updated } : m)))
+            {
+            setMonitors((prev) => prev.map((m) => (m.id === updated.id ? { ...m, ...updated } : m)));
+            fetchMonitors();
+          }
           }
         />
       )}

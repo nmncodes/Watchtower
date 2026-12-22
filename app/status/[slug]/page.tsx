@@ -4,6 +4,8 @@ import { useState, useEffect } from 'react';
 import { useParams } from 'next/navigation';
 import { Card } from '@/components/ui/card';
 import { CheckCircle2, XCircle, AlertCircle, Loader2 } from 'lucide-react';
+import { UptimeBar, type UptimeSlot } from '@/components/uptime-bar';
+import { formatUptime } from '@/lib/engine/format';
 
 interface Monitor {
   id: string;
@@ -12,6 +14,8 @@ interface Monitor {
   status: string;
   lastCheckAt: string | null;
   regionalStatus: RegionStatus[];
+  uptime90d: number | null;
+  days: UptimeSlot[];
 }
 
 interface RegionStatus {
@@ -138,6 +142,12 @@ export default function PublicStatusPage() {
                           </p>
                         </div>
                       </div>
+                      <p className="text-sm tabular-nums text-muted-foreground">{formatUptime(monitor.uptime90d)} uptime</p>
+                    </div>
+
+                    <div className="mt-4">
+                      <UptimeBar slots={monitor.days} unit="day" height={28} label={`${monitor.name}, last 90 days: ${formatUptime(monitor.uptime90d)} uptime`} />
+                      <div className="mt-1 flex justify-between text-xs text-muted-foreground"><span>90 days ago</span><span>Today</span></div>
                     </div>
 
                     {monitor.regionalStatus.length > 0 && (

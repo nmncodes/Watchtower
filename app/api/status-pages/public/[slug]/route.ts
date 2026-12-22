@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { DAY, summarize } from "@/lib/engine";
+import { loadIntervals, uptimeSlots, watchedUntilOf } from "@/lib/monitor-stats";
 
 // GET /api/status-pages/public/:slug — public, no auth required
 export async function GET(
@@ -27,6 +29,9 @@ export async function GET(
               name: true,
               url: true,
               status: true,
+              interval: true,
+              sloTarget: true,
+              lastCheckAt: true,
               checks: {
                 orderBy: { createdAt: "desc" },
                 take: 1,
@@ -47,14 +52,22 @@ export async function GET(
           })
         : [];
 
+    const now = Date.now();
+    const from = now - 90 * DAY;
+    const intervals = await loadIntervals(monitors.map((m) => m.id), new Date(from));
+
     const monitorsWithRegions = monitors.map((monitor) => {
       const latestCheck = monitor.checks[0];
+      const own = intervals.get(monitor.id)!;
+      const until = watchedUntilOf(monitor, now);
       return {
         id: monitor.id,
         name: monitor.name,
         url: monitor.url,
         status: monitor.status,
-        lastCheckAt: latestCheck?.createdAt ?? null,
+        lastCheckAt: monitor.lastCheckAt,
+        uptime90d: summarize(own, from, now, until).ratio,
+        days: uptimeSlots(own, from, now, 90, until),
         regionalStatus: latestCheck?.regionResults ?? [],
       };
     });

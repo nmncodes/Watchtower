@@ -1,13 +1,15 @@
 /**
- * Next.js instrumentation entrypoint.
- *
- * Scheduling is intentionally handled by an external cron provider
- * (for example cron-job.org) calling /api/cron.
+ * Next.js instrumentation entrypoint. Runs once when the server starts.
  */
 export async function onRequestError() {
   // required export — no-op
 }
 
 export async function register() {
-  // External schedulers invoke /api/cron directly
+  // The condition has to be exactly this for Next to leave the import out of
+  // the edge bundle, where Prisma cannot run.
+  if (process.env.NEXT_RUNTIME === "nodejs") {
+    const { ensureClock } = await import("./lib/scheduler");
+    ensureClock();
+  }
 }

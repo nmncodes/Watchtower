@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { createMonitorSchema, type CreateMonitorInput } from "@/lib/validations";
+import { createHeartbeatSchema, createMonitorSchema, type CreateMonitorInput } from "@/lib/validations";
+import { deadlineAfter, newHeartbeatToken } from "@/lib/heartbeat";
 import { getCurrentMonitorActor } from "@/lib/session";
 import { checkMonitor } from "@/lib/monitor-checker";
 import { Prisma } from "@/lib/generated/prisma/client";
-import { detectCycle } from "@/lib/graph-utils";
+import { ownsAllMonitors } from "@/lib/graph-utils";
+import { loadStats } from "@/lib/monitor-stats";
 
 const CREATE_DEDUPE_WINDOW_MS = Number(process.env.MONITOR_CREATE_DEDUPE_WINDOW_MS ?? "30000");
 
@@ -50,9 +52,11 @@ export async function GET() {
           take: 30,
           select: { status: true, responseTime: true, createdAt: true },
         },
+        dependencies: { select: { id: true } },
       },
     });
-    return NextResponse.json(monitors);
+    const stats = await loadStats(monitors);
+    return NextResponse.json(monitors.map((m) => ({ ...m, stats: stats.get(m.id) })));
   } catch (error) {
     console.error(error);
     return NextResponse.json({ error: "Failed to fetch monitors" }, { status: 500 });
@@ -68,6 +72,34 @@ export async function POST(request: Request) {
     }
 
     const body = await request.json();
+
+    if (body?.kind === "HEARTBEAT") {
+      const job = createHeartbeatSchema.safeParse(body);
+      if (!job.success) {
+        return NextResponse.json(
+          { error: "Validation failed", details: job.error.flatten().fieldErrors },
+          { status: 400 }
+        );
+      }
+      const { dependencyIds, ...data } = job.data;
+      if (!(await ownsAllMonitors(actor.userId, dependencyIds))) {
+        return NextResponse.json({ error: "Unknown dependency" }, { status: 400 });
+      }
+      const heartbeat = await prisma.monitor.create({
+        data: {
+          ...data,
+          url: "",
+          userId: actor.userId,
+          status: "UP",
+          heartbeatToken: newHeartbeatToken(),
+          // The first run gets a full interval before anyone worries.
+          nextCheckAt: deadlineAfter(new Date(), data),
+          dependencies: { connect: dependencyIds.map((id) => ({ id })) },
+        },
+      });
+      return NextResponse.json(heartbeat, { status: 201 });
+    }
+
     const parsed = createMonitorSchema.safeParse(body);
 
     if (!parsed.success) {
@@ -89,12 +121,17 @@ export async function POST(request: Request) {
     }
 
     const { dependencyIds, ...prismaData } = monitorInput;
+    if (!(await ownsAllMonitors(actor.userId, dependencyIds))) {
+      return NextResponse.json({ error: "Unknown dependency" }, { status: 400 });
+    }
 
     const monitor = await prisma.monitor.create({
       data: { 
         ...prismaData, 
         userId: actor.userId, 
         status: "UP",
+        // Checked below, right away. This is the fallback if that is cut short.
+        nextCheckAt: new Date(Date.now() + 60_000),
         dependencies: {
           connect: dependencyIds.map((id) => ({ id }))
         }
@@ -123,7 +160,3 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Failed to create monitor" }, { status: 500 });
   }
 }
-
-
-
-
